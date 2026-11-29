@@ -41,7 +41,14 @@ import pymed
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-DB_FILE = os.path.expanduser(os.getenv("MED_SEARCH_DB", "pubmed_agent_cache.db"))
+# Default state DB lives next to this script, so rob / watch / prisma / cache
+# state is the same no matter which directory the CLI is run from. (A relative
+# default silently switched databases with the working directory — a rob
+# judgement stored from ~ was invisible from anywhere else.) An explicit
+# MED_SEARCH_DB is used exactly as given.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_FILE = os.path.expanduser(os.getenv(
+    "MED_SEARCH_DB", os.path.join(_SCRIPT_DIR, "pubmed_agent_cache.db")))
 AGENT_EMAIL = os.getenv("MED_SEARCH_EMAIL", "your_official_email@example.com")
 DEFAULT_TTL_DAYS = int(os.getenv("MED_SEARCH_TTL", "30"))
 MAX_BACKOFF_ATTEMPTS = 4
@@ -318,7 +325,11 @@ def _pubmed_abstract_from_xml(xml_obj) -> str:
     root = _xml_root(xml_obj)
     if root is None:
         return ""
-    el = root.find(".//Article/Abstract") or root.find(".//Abstract")
+    # NB: Element truth-testing (`el or ...`) is deprecated in ElementTree
+    # and will raise in a future Python version — compare with None explicitly.
+    el = root.find(".//Article/Abstract")
+    if el is None:
+        el = root.find(".//Abstract")
     return _abstract_with_labels(el)
 
 
@@ -688,6 +699,26 @@ def http_request(
 # ---------------------------------------------------------------------------
 # PubMed helpers
 # ---------------------------------------------------------------------------
+def _clean_doi(value) -> str | None:
+    """Return a single DOI. pymed joins every DOI ArticleId it finds with
+    newlines (the article's own DOI plus others — e.g. PMID 40194304 came
+    back with 3), so take the first token that looks like a DOI
+    (``10.<prefix>/<suffix>``) and strip any ``https://doi.org/`` prefix.
+    Returns None when nothing usable is present."""
+    if not value:
+        return None
+    for tok in str(value).split():
+        tok = tok.strip().strip(",;")
+        for prefix in ("https://doi.org/", "http://doi.org/",
+                       "https://dx.doi.org/", "http://dx.doi.org/"):
+            if tok.lower().startswith(prefix):
+                tok = tok[len(prefix):]
+                break
+        if tok.startswith("10.") and "/" in tok:
+            return tok
+    return None
+
+
 def _pubmed_client() -> pymed.PubMed:
     pubmed = pymed.PubMed(tool="AgentCLI", email=AGENT_EMAIL)
     api_key = os.getenv("NCBI_API_KEY")
@@ -761,7 +792,7 @@ def search_pubmed(query: str, max_results: int,
             "is_open_access": False,
             "study_type": detect_study_type(title, abstract, mesh_types),
             "pub_types": mesh_types,
-            "doi": getattr(art, "doi", None),
+            "doi": _clean_doi(getattr(art, "doi", None)),
         }
         record.update(_retraction_flags(mesh_types))
         articles.append(record)
@@ -819,7 +850,7 @@ def pmid_metadata(pmid: str) -> dict | None:
     if not results:
         return None
     art = results[0]
-    doi = getattr(art, "doi", None)
+    doi = _clean_doi(getattr(art, "doi", None))
     title = getattr(art, "title", "Untitled")
     abstract = getattr(art, "abstract", "No abstract available")
     pub_date = getattr(art, "publication_date", None)
@@ -1051,7 +1082,7 @@ def search_europepmc(query: str, max_results: int,
             "in_pmc": art.get("inPMC") == "Y",
             "is_open_access": art.get("isOpenAccess") == "Y",
             "study_type": detect_study_type(title, abstract, pub_types),
-            "doi": art.get("doi"),
+            "doi": _clean_doi(art.get("doi")),
             **_retraction_flags(pub_types, _epmc_comments(art)),
         })
     return articles
@@ -1288,7 +1319,12 @@ def _fetch_one_pmid(pmid: str, section: str, limit: int, ttl: int) -> dict:
     for optional in ("doi", "journal", "authors", "mesh_keywords", "proxy_url",
                      "pub_types", "cached", "cached_stale", "refreshed"):
         if out.get(optional):
-            resp[optional] = out[optional]
+            # Sanitise here too: cached payloads saved before the DOI fix may
+            # still carry a newline-joined DOI.
+            resp[optional] = (_clean_doi(out[optional]) if optional == "doi"
+                              else out[optional])
+            if optional == "doi" and not resp[optional]:
+                del resp[optional]
 
     # Select and truncate text
     raw: str = ""
@@ -1688,7 +1724,8 @@ def _esummary_to_record(pmid: str, rec: dict) -> dict:
     doi = None
     for aid in rec.get("articleids", []) or []:
         if isinstance(aid, dict) and aid.get("idtype") == "doi":
-            doi = aid.get("value")
+            doi = _clean_doi(aid.get("value"))
+            break  # first DOI only; later ArticleIds are other papers'
     return {
         "pmid": pmid,
         "title": rec.get("title", "Untitled"),
@@ -2016,7 +2053,7 @@ def _refs_openalex(pmid: str, max_results: int, degraded: str | None) -> tuple[l
                         pmid_val = str(val).rsplit("/", 1)[-1]
                 out.append({
                     "pmid": pmid_val,
-                    "doi": (w.get("doi") or "").replace("https://doi.org/", "") or None,
+                    "doi": _clean_doi(w.get("doi")),
                     "title": w.get("title"),
                     "year": str(w.get("publication_year") or ""),
                 })
@@ -2067,6 +2104,12 @@ def export_cmd(pmids: str, fmt: str, out: str | None, screen: bool) -> None:
         r = _esummary_to_record(pid, rec)
         # Abstract (with structured labels) comes from the metadata endpoint.
         meta = pmid_metadata(pid) or {}
+        # Canonical date: use the metadata endpoint's date (pymed
+        # publication_date), the same date search/fetch report. The ESummary
+        # pubdate above is the journal issue date and can differ by days
+        # (e.g. PMID 40194304: 2025-04-04 vs 2025-04-07).
+        if meta.get("date"):
+            r["date"] = meta["date"]
         r["abstract"] = meta.get("abstract") or ""
         r["journal_full"] = meta.get("journal") or r.get("journal")
         r["authors_full"] = meta.get("authors") or r.get("authors")
