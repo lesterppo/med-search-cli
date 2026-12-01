@@ -62,6 +62,56 @@ def test_search_cache_operators_safe():
     assert search_cache("x OR y", 5) == [] or isinstance(search_cache("x OR y", 5), list)
 
 
+def test_pubmed_title_from_xml_italic_lead():
+    # pymed's getContent uses .text only, so a title starting with
+    # <i>...</i> comes back "" — e.g. PMIDs 41809471 / 40564854.
+    # The XML title must be recovered with itertext().
+    import xml.etree.ElementTree as ET
+    xml = ET.fromstring(
+        "<PubmedArticle><MedlineCitation><Article>"
+        "<ArticleTitle><i>Klebsiella pneumoniae</i> as leading cause "
+        "of pyogenic liver abscess.</ArticleTitle>"
+        "</Article></MedlineCitation></PubmedArticle>")
+    assert med_search_cli._pubmed_title_from_xml(xml) == (
+        "Klebsiella pneumoniae as leading cause of pyogenic liver "
+        "abscess.")
+    assert med_search_cli._pubmed_title_from_xml(None) == ""
+
+
+def test_tiab_stopwords_drop_vs_not_versus():
+    # "vs" is not a TIAB word in the target papers (they say "versus");
+    # AND-ing it zeroes Q8. "versus" is a real title word and stays.
+    assert "vs" in med_search_cli._TIAB_STOPWORDS
+    assert "versus" not in med_search_cli._TIAB_STOPWORDS
+    # "surgery" is also a stopword (2026-12-02): Lin/Mahmoud lack both
+    # "pyogenic" and "surgery" in TIAB, so leave-one-out could never
+    # reach them for the Q8 "vs" query while "versus" could.
+    assert "surgery" in med_search_cli._TIAB_STOPWORDS
+
+
+def test_relaxed_pubmed_pmids_leave_one_out():
+    # No network: stub esearch. Strict AND returns 0; dropping
+    # "pyogenic" returns the two target papers, dropping anything else
+    # returns nothing — the relaxed union must contain both targets.
+    calls = {}
+
+    def fake_esearch(query, retmax, from_date=None, to_date=None):
+        calls[query] = True
+        if '"pyogenic"[TIAB]' not in query and '"liver"[TIAB]' in query:
+            return 2, ["37518084", "37007580"]
+        return 0, []
+
+    orig = med_search_cli._esearch_ids
+    try:
+        med_search_cli._esearch_ids = fake_esearch
+        ids, did_relax = med_search_cli._relaxed_pubmed_pmids(
+            ["pyogenic", "liver", "abscess"], 10)
+        assert did_relax is True, (ids, did_relax)
+        assert "37518084" in ids and "37007580" in ids, ids
+    finally:
+        med_search_cli._esearch_ids = orig
+
+
 def test_pushdown_clauses():
     pm, ep = pushdown_clauses({"RCT", "Meta-Analysis"})
     assert "[pt]" in pm and "PUB_TYPE" in ep, (pm, ep)
@@ -169,3 +219,384 @@ def test_stale_fetch_refreshes_synchronously(tmp_path=None):
                 os.remove(db + suffix)
             except OSError:
                 pass
+
+
+# --- 2026-12-02 fix2 tests -------------------------------------------------
+def test_europepmc_query_maps_vs_to_versus_plain():
+    # "vs" maps to "versus" (the papers say "versus", never "vs");
+    # dropping it made the "vs" pool broader than the "versus" pool
+    # and Lin/Mahmoud still ranked out. Quoted phrases are untouched.
+    out = europepmc_query("pyogenic liver abscess drainage vs aspiration")
+    assert " vs " not in f" {out} ", out
+    assert "versus" in out, out
+    assert "versus" in europepmc_query("drainage versus aspiration"), out
+    quoted = europepmc_query('"a vs b" liver abscess')
+    assert "vs" in quoted and "versus" not in quoted, quoted
+
+
+def test_europepmc_query_maps_vs_pubmed_syntax():
+    out = europepmc_query('"pyogenic"[tiab] "liver"[tiab] "abscess"[tiab] vs "drainage"[tiab]')
+    assert " vs " not in f" {out} ", out
+    assert "versus" in out, out
+    assert "TITLE_ABS" in out, out
+
+
+def test_epmc_unescape_title():
+    assert med_search_cli._unescape_epmc_text(
+        "Hypermucoviscous &lt;i&gt;Klebsiella pneumoniae&lt;/i&gt; liver abscess") == (
+        "Hypermucoviscous <i>Klebsiella pneumoniae</i> liver abscess")
+    assert med_search_cli._unescape_epmc_text("Fish &amp; chips") == "Fish & chips"
+    assert med_search_cli._unescape_epmc_text(None) == ""
+
+
+def test_citation_sort_before_truncation():
+    # The sort key must rank a term-matching cited paper above an
+    # ultra-cited generic one, and cited_by=None last — so sorting
+    # before truncating to max_results keeps the right papers.
+    recs = [
+        {"pmid": "1", "title": "Global burden of disease", "mesh_keywords": [],
+         "cited_by": 10451},
+        {"pmid": "2", "title": "Pyogenic liver abscess drainage", "mesh_keywords": [],
+         "cited_by": 120},
+        {"pmid": "3", "title": "Liver abscess management", "mesh_keywords": [],
+         "cited_by": None},
+    ]
+    toks = med_search_cli._query_match_tokens("liver abscess drainage")
+    ranked = sorted(recs, key=lambda r: med_search_cli._citation_sort_key(r, toks))
+    assert [r["pmid"] for r in ranked] == ["2", "3", "1"], ranked
+    # "3" also matches the terms but has no citation data, so it sits
+    # above the non-matching GBD paper and below the cited match.
+    # One-token match must not count: MeSH "Liver" alone is not a
+    # "liver abscess" match (IL-6 paper, 1,884 cites, ranked 2nd under
+    # the old any-token gate).
+    one_tok = {"pmid": "4", "title": "Interleukin-6 and the acute phase response",
+               "mesh_keywords": ["Liver"], "cited_by": 1884}
+    assert med_search_cli._citation_sort_key(one_tok, toks)[0] == 1, one_tok
+    # No title/MeSH match anywhere: fall back to raw citation order.
+    recs2 = [
+        {"pmid": "a", "title": "Unrelated", "mesh_keywords": [], "cited_by": 5},
+        {"pmid": "b", "title": "Also unrelated", "mesh_keywords": [], "cited_by": 900},
+    ]
+    ranked2 = sorted(recs2, key=lambda r: med_search_cli._citation_sort_key(r, toks))
+    assert [r["pmid"] for r in ranked2] == ["b", "a"], ranked2
+
+
+def test_retraction_flags_comments_corrections():
+    # ESummary has no commentcorrectionlist; PubMed XML CommentsCorrections
+    # RefType="ErratumIn" must flag the original as corrected (PMID 38096412).
+    import xml.etree.ElementTree as ET
+    xml = ET.fromstring(
+        "<PubmedArticle><MedlineCitation><Article>"
+        "<CommentsCorrectionsList>"
+        "<CommentsCorrections RefType=\"ErratumIn\"><PMID>41296738</PMID>"
+        "</CommentsCorrections>"
+        "<CommentsCorrections RefType=\"UpdateOf\"><PMID>37398354</PMID>"
+        "</CommentsCorrections>"
+        "</CommentsCorrectionsList>"
+        "</Article></MedlineCitation></PubmedArticle>")
+    comments = med_search_cli._pubmed_comments_corrections(xml)
+    assert comments == ["ErratumIn"], comments
+    flags = med_search_cli._retraction_flags(["Journal Article"], comments)
+    assert flags.get("corrected") is True, flags
+    assert med_search_cli._retraction_flags(["Journal Article"], ["RetractionIn"]).get("retracted") is True
+    assert med_search_cli._retraction_flags(["Journal Article"], ["ExpressionOfConcernIn"]).get("expression_of_concern") is True
+    # The correction notice itself stays flagged via its pub type.
+    flags2 = med_search_cli._retraction_flags(["Journal Article", "Published Erratum"])
+    assert flags2.get("corrected") is True
+
+
+def test_detect_study_types_dual():
+    tags = med_search_cli.detect_study_types(
+        "A meta-analysis and systematic review", "", ["Meta-Analysis", "Systematic Review"])
+    assert "Meta-Analysis" in tags and "Systematic Review" in tags, tags
+    assert med_search_cli.detect_study_type("x", "", ["Meta-Analysis"]) == "Meta-Analysis"
+
+
+def test_iso_pubdate_year_only_midpoint():
+    # Year-only must not fabricate 1 January.
+    assert med_search_cli._iso_from_pubdate("2023") == "2023-06-15"
+    assert med_search_cli._iso_from_pubdate("2023 Dec") == "2023-12-15"
+    assert med_search_cli._iso_from_pubdate("2023 Dec 19") == "2023-12-19"
+
+
+def test_dynamic_timeout_europepmc_floor():
+    # A fresh process has no latency samples: EPMC floor must be >= 15 s,
+    # not the old 4.0 s that could never succeed against ~16 s latency.
+    med_search_cli._latency.clear()
+    assert med_search_cli._dynamic_timeout("europepmc") >= 15.0
+    assert med_search_cli._dynamic_timeout("ncbi") >= 10.0
+
+
+def test_epmc_cache_key_and_ttl():
+    # Cache is keyed on the FULL URL (query + params): same URL -> same
+    # key/body, a different pageSize -> a different key. TTL: search 1
+    # day, enrichment/citations/references 7 days; expired entries miss.
+    import sqlite3
+    import tempfile
+    assert med_search_cli._epmc_cache_ttl_days("search") == 1
+    assert med_search_cli._epmc_cache_ttl_days("enrichment") == 7
+    assert med_search_cli._epmc_cache_ttl_days("citations") == 7
+    assert med_search_cli._epmc_cache_ttl_days("references") == 7
+    u1 = "https://x/search?query=liver&pageSize=5"
+    u2 = "https://x/search?query=liver&pageSize=10"
+    assert med_search_cli._epmc_cache_key(u1) == med_search_cli._epmc_cache_key(u1)
+    assert med_search_cli._epmc_cache_key(u1) != med_search_cli._epmc_cache_key(u2)
+    now = 1700000000.0
+    assert med_search_cli._epmc_cache_fresh(now - 86399, 1, now) is True
+    assert med_search_cli._epmc_cache_fresh(now - 86401, 1, now) is False
+    assert med_search_cli._epmc_cache_fresh(now - 7 * 86400 + 1, 7, now) is True
+    db = tempfile.mktemp(suffix=".db")
+    orig_db = med_search_cli.DB_FILE
+    try:
+        med_search_cli.DB_FILE = db
+        med_search_cli.init_db()
+        med_search_cli._epmc_cache_put(u1, b'{"a":1}', "search")
+        assert med_search_cli._epmc_cache_get(u1, "search") == b'{"a":1}'
+        assert med_search_cli._epmc_cache_get(u2, "search") is None
+        # Backdate past the 1-day search TTL -> miss (not a stale hit).
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE epmc_cache SET fetched_at=? WHERE url_hash=?",
+                     (1700000000.0 - 2 * 86400, med_search_cli._epmc_cache_key(u1)))
+        conn.commit()
+        conn.close()
+        assert med_search_cli._epmc_cache_get(u1, "search") is None
+        # Errors / empty bodies are never cached.
+        med_search_cli._epmc_cache_put(u1, b"", "search")
+        assert med_search_cli._epmc_cache_get(u1, "search") is None
+    finally:
+        med_search_cli.DB_FILE = orig_db
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(db + suffix)
+            except OSError:
+                pass
+
+
+def test_circuit_breaker_state_machine():
+    # Pure state machine, fake clock, no network: closed -> open after
+    # 3 consecutive failures -> half-open after the 5-minute cooldown
+    # -> closed again on one success; a failed probe re-opens it.
+    allow = med_search_cli._breaker_allow
+    trans = med_search_cli._breaker_transition
+    now = 1700000000.0
+    assert allow(0, None, now) is True
+    assert allow(2, None, now) is True
+    f, opened = trans(0, None, False, now)
+    assert (f, opened) == (1, None)
+    f, opened = trans(f, opened, False, now + 1)
+    assert (f, opened) == (2, None)
+    f, opened = trans(f, opened, False, now + 2)
+    assert f == 3 and opened == now + 2
+    assert allow(f, opened, now + 3) is False          # open, in cooldown
+    assert allow(f, opened, now + 2 + 299) is False    # still in cooldown
+    assert allow(f, opened, now + 2 + 300) is True     # half-open probe
+    f2, opened2 = trans(f, opened, True, now + 302)
+    assert (f2, opened2) == (0, None)                 # success resets
+    f3, opened3 = trans(f, opened, False, now + 302)
+    assert f3 == 4 and opened3 == now + 302            # failed probe re-opens
+
+
+def test_epmc_get_cache_hit_no_network():
+    # A cached response is returned without any HTTP call — even when
+    # the breaker is open (cache first, breaker second).
+    import tempfile
+    import time as _time
+    db = tempfile.mktemp(suffix=".db")
+    orig_db = med_search_cli.DB_FILE
+    orig_http = med_search_cli.http_request
+    calls = []
+    try:
+        med_search_cli.DB_FILE = db
+        med_search_cli.init_db()
+        body = b'{"resultList":{"result":[]}}'
+        med_search_cli.http_request = lambda *a, **k: (calls.append(a[0]), body)[1]
+        url = "https://x/search?query=liver&pageSize=5"
+        assert med_search_cli._epmc_get(url, "search") == body
+        assert len(calls) == 1
+        assert med_search_cli._epmc_get(url, "search") == body
+        assert len(calls) == 1  # second call served from cache
+        # Trip the breaker by hand; the cached hit must still be served.
+        conn = med_search_cli._connect()
+        conn.execute("INSERT OR REPLACE INTO epmc_breaker (id, consecutive_failures, opened_at) "
+                     "VALUES (1, 3, ?)", (_time.time(),))
+        conn.commit()
+        conn.close()
+        assert med_search_cli._epmc_get(url, "search") == body
+        assert len(calls) == 1
+    finally:
+        med_search_cli.http_request = orig_http
+        med_search_cli.DB_FILE = orig_db
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(db + suffix)
+            except OSError:
+                pass
+
+
+def test_epmc_get_breaker_skips_network():
+    # With 3 consecutive failures inside the cooldown, _epmc_get
+    # returns None without touching the network; after the cooldown a
+    # probe call goes out and a success resets the breaker.
+    import tempfile
+    import time as _time
+    db = tempfile.mktemp(suffix=".db")
+    orig_db = med_search_cli.DB_FILE
+    orig_http = med_search_cli.http_request
+    calls = []
+    try:
+        med_search_cli.DB_FILE = db
+        med_search_cli.init_db()
+        conn = med_search_cli._connect()
+        conn.execute("INSERT INTO epmc_breaker (id, consecutive_failures, opened_at) "
+                     "VALUES (1, 3, ?)", (_time.time(),))
+        conn.commit()
+        conn.close()
+        med_search_cli.http_request = lambda *a, **k: (calls.append(a[0]), b'{}')[1]
+        assert med_search_cli._epmc_get("https://x/search?q=a", "search") is None
+        assert calls == []
+        # Cooldown elapsed: probe goes out, success resets failures to 0.
+        conn = med_search_cli._connect()
+        conn.execute("UPDATE epmc_breaker SET opened_at=? WHERE id=1",
+                     (_time.time() - 301,))
+        conn.commit()
+        conn.close()
+        med_search_cli.http_request = lambda *a, **k: (calls.append(a[0]), b'{"ok":1}')[1]
+        assert med_search_cli._epmc_get("https://x/search?q=a", "search") == b'{"ok":1}'
+        assert len(calls) == 1
+        assert med_search_cli._epmc_breaker_get()[0] == 0
+    finally:
+        med_search_cli.http_request = orig_http
+        med_search_cli.DB_FILE = orig_db
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(db + suffix)
+            except OSError:
+                pass
+
+
+def test_http_request_attempts_by_kind():
+    # Retry budget fitted to the probes: fullTextXML 1 attempt (the 500
+    # is reproducible), search/citations/references 2, other endpoints 4.
+    import urllib.error
+    calls = []
+
+    def always_503(req, timeout=None):
+        calls.append(1)
+        raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable",
+                                     hdrs=None, fp=None)
+
+    orig_open = urllib.request.urlopen
+    orig_sleep = med_search_cli._sleep_capped
+    try:
+        urllib.request.urlopen = always_503
+        med_search_cli._sleep_capped = lambda s, d=None: None
+        med_search_cli.http_request("https://x/PMC1/fullTextXML", "europepmc",
+                                    kind="fulltext", timeout=0.1)
+        assert len(calls) == 1, calls
+        calls.clear()
+        med_search_cli.http_request("https://x/search?q=a", "europepmc",
+                                    kind="search", timeout=0.1)
+        assert len(calls) == 2, calls
+        calls.clear()
+        med_search_cli.http_request("https://x/MED/1/citations", "europepmc",
+                                    timeout=0.1)  # kind inferred from URL
+        assert len(calls) == 2, calls
+        calls.clear()
+        med_search_cli.http_request("https://eutils.ncbi.nlm.nih.gov/x", "ncbi",
+                                    timeout=0.1)
+        assert len(calls) == 4, calls
+    finally:
+        urllib.request.urlopen = orig_open
+        med_search_cli._sleep_capped = orig_sleep
+
+
+def test_epmc_date_sort_fallback():
+    # FIRST_PDATE sort is the flakiest (0/1 in the probes): if the leg
+    # fails on it, search_europepmc retries once with relevance sort
+    # inside the same leg budget and flags the fallback.
+    orig_get = med_search_cli._epmc_get
+    seen = []
+
+    def fake_get(url, kind, deadline=None, attempts=2, timeout=12.0, **kwargs):
+        seen.append(url)
+        if "FIRST_PDATE" in url:
+            return None
+        return (b'{"resultList":{"result":[{"pmid":"123",'
+                b'"title":"Liver abscess drainage",'
+                b'"firstPublicationDate":"2023-01-01","citedByCount":5,'
+                b'"pubTypeList":{"pubType":["Journal Article"]}}]}}')
+
+    try:
+        med_search_cli._epmc_get = fake_get
+        med_search_cli._EPMC_LEG_INFO["sort_fallback"] = False
+        med_search_cli._LEG_FAILURES.clear()
+        recs = med_search_cli.search_europepmc("liver abscess", 5, sort="date")
+        assert len(recs) == 1 and recs[0]["pmid"] == "123", recs
+        assert med_search_cli._EPMC_LEG_INFO["sort_fallback"] is True
+        assert any("FIRST_PDATE" in u for u in seen)
+        assert any("FIRST_PDATE" not in u for u in seen)
+        assert "europepmc" not in med_search_cli._LEG_FAILURES
+    finally:
+        med_search_cli._epmc_get = orig_get
+
+
+def test_epmc_get_count_failure():
+    # A fallback retry must not double-count the failure the first
+    # attempt already recorded: with count_failure=False a failed call
+    # leaves the breaker count unchanged, and a success resets it.
+    import tempfile
+    db = tempfile.mktemp(suffix=".db")
+    orig_db = med_search_cli.DB_FILE
+    orig_http = med_search_cli.http_request
+    try:
+        med_search_cli.DB_FILE = db
+        med_search_cli.init_db()
+        med_search_cli.http_request = lambda *a, **k: None
+        assert med_search_cli._epmc_get("https://x/search?q=a", "search") is None
+        assert med_search_cli._epmc_breaker_get()[0] == 1
+        assert med_search_cli._epmc_get("https://x/search?q=a", "search",
+                                        count_failure=False) is None
+        assert med_search_cli._epmc_breaker_get()[0] == 1
+        med_search_cli.http_request = lambda *a, **k: b'{"ok":1}'
+        assert med_search_cli._epmc_get("https://x/search?q=a", "search") == b'{"ok":1}'
+        assert med_search_cli._epmc_breaker_get()[0] == 0
+    finally:
+        med_search_cli.http_request = orig_http
+        med_search_cli.DB_FILE = orig_db
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(db + suffix)
+            except OSError:
+                pass
+
+
+def test_epmc_no_keepalive_and_user_agent():
+    # Keep-alive is deliberately NOT implemented (probes: keep-alive
+    # 80% vs fresh 100%, proxy-fragile) — the HTTP layer uses fresh
+    # urllib connections, and the default User-Agent is descriptive.
+    import inspect
+    src = inspect.getsource(med_search_cli.http_request)
+    assert "med-search-cli/3.0" in src
+    # No connection reuse: no http.client connection object is created.
+    assert "HTTPSConnection" not in src and "HTTPConnection" not in src
+    assert "keep-alive" in src.lower() or "Keep-alive" in src
+
+
+if __name__ == "__main__":
+    # pytest is not installed in the VM, and `python3 tests/test_pure.py`
+    # used to exit 0 without executing any test. Run all zero-arg
+    # test_* functions directly.
+    import traceback
+    names = [n for n in sorted(dir()) if n.startswith("test_")]
+    passed, failed = 0, []
+    for name in names:
+        try:
+            globals()[name]()
+            passed += 1
+        except Exception:
+            failed.append(name)
+            traceback.print_exc()
+    print(f"{passed} passed, {len(failed)} failed of {len(names)}")
+    if failed:
+        print("FAILED:", failed)
+        raise SystemExit(1)

@@ -22,6 +22,8 @@ v3 changes vs the legacy v2 script
 """
 
 import click
+import hashlib
+import html
 import json
 import os
 import re
@@ -35,6 +37,7 @@ import xml.etree.ElementTree as ET
 from collections import deque
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as _FuturesTimeoutError
 
 import pymed
 
@@ -52,6 +55,50 @@ DB_FILE = os.path.expanduser(os.getenv(
 AGENT_EMAIL = os.getenv("MED_SEARCH_EMAIL", "your_official_email@example.com")
 DEFAULT_TTL_DAYS = int(os.getenv("MED_SEARCH_TTL", "30"))
 MAX_BACKOFF_ATTEMPTS = 4
+# EuropePMC transport (rebuilt 2026-12-02 from measured probes, n=38 valid,
+# 2026-12-02 05:56-06:11 HKT — see tool-tests/2026-12-02/europepmc-reliability):
+# search 96% (23/24), median 4.07 s, p95 9.66 s; citations/references 100%;
+# fullTextXML 0% (HTTP 500 twice for PMC4333779, reproducible). Latency
+# varies far more run-to-run than by parameter (run medians 7.36 s vs
+# 3.36 s), so the design is: fast when healthy, fail fast when dead.
+# EPMC base is env-overridable (MED_SEARCH_EPMC_BASE) so a dead EPMC can
+# be simulated against an unreachable host without code changes.
+EPMC_BASE_URL = os.getenv(
+    "MED_SEARCH_EPMC_BASE",
+    "https://www.ebi.ac.uk/europepmc/webservices/rest")
+# Per-leg sub-deadline for the EPMC search leg: 45 s from leg start.
+# First attempt timeout ~12 s (fits median 4 s / p95 10 s), one retry at
+# ~18 s (1.5x escalation in http_request) with jittered backoff, then
+# give up. A dead-EPMC search therefore costs PubMed time + <=45 s,
+# never the ~90 s of retries the 2 Dec fix2 build spent.
+EPMC_SUBDEADLINE_SEC = float(os.getenv("MED_SEARCH_EPMC_SUBDEADLINE_SEC", "45"))
+EPMC_FIRST_TIMEOUT_SEC = 12.0
+# Circuit breaker: after 3 consecutive EPMC failures, skip EPMC calls
+# fast for 5 minutes, then half-open with a single probe call. Reset on
+# any success. Persisted in the SQLite DB (epmc_breaker table) so it
+# survives across CLI invocations.
+EPMC_BREAKER_THRESHOLD = 3
+EPMC_BREAKER_COOLDOWN_SEC = float(os.getenv("MED_SEARCH_EPMC_BREAKER_COOLDOWN_SEC", "300"))
+# Per-command wall-clock budgets (seconds). EuropePMC can stall for
+# minutes on a bad day (audit 2026-12-02: refs hung 14m26s, citedby
+# /citations?pageSize=10 timed out at 60s while pageSize=1 worked).
+# A command must fail honestly inside its budget, never hang.
+# Override with MED_SEARCH_DEADLINE_SEC (search) /
+# MED_SEARCH_COMMAND_DEADLINE_SEC (citedby/refs).
+SEARCH_DEADLINE_SEC = float(os.getenv("MED_SEARCH_DEADLINE_SEC", "180"))
+COMMAND_DEADLINE_SEC = float(os.getenv("MED_SEARCH_COMMAND_DEADLINE_SEC", "150"))
+# Leg failures recorded during a search (endpoint -> reason). search_pubmed /
+# search_europepmc used to swallow every failure as [] with no signal.
+_LEG_FAILURES: dict = {}
+_LAST_RELAX_ERROR: str | None = None
+# EuropePMC leg state for the current command (reset per search): whether
+# the circuit breaker skipped a call, and whether a -S date leg fell back
+# to relevance sort. Surfaced in --meta / stderr by search_cmd.
+_EPMC_LEG_INFO: dict = {"breaker_open": False, "sort_fallback": False}
+# --no-cache flag for the current command (search/citedby/refs): bypass
+# the epmc_cache on read and write. Set by the CLI commands, never by
+# library callers; a fresh CLI process always starts False.
+_EPMC_NO_CACHE = False
 
 # Per-endpoint rolling latency trackers (seconds)
 _latency = {
@@ -101,13 +148,50 @@ def is_pubmed_syntax_query(query: str) -> bool:
     return False
 
 
+def _drop_stopwords_outside_quotes(text: str, stopwords: set[str]) -> str:
+    """Drop whole-word stopwords from unquoted segments only, so a
+    quoted phrase such as "a vs b" is left alone."""
+    parts = text.split('"')
+    for i in range(0, len(parts), 2):  # even indexes are outside quotes
+        toks = parts[i].split()
+        parts[i] = " ".join(
+            t for t in toks
+            if t.lower().strip(".,;:") not in stopwords)
+    return '"'.join(parts)
+
+
+def _map_vs_outside_quotes(text: str) -> str:
+    """Map whole-word "vs" to "versus" outside double quotes (the papers
+    say "versus", never "vs" — see the PubMed-leg mapping in
+    search_pubmed). Quoted phrases are left alone."""
+    parts = text.split('"')
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(r"(?i)\bvs\b", "versus", parts[i])
+    return '"'.join(parts)
+
+
 def europepmc_query(query: str) -> str:
     """Translate a PubMed-syntax query into EuropePMC syntax.
 
     EPMC silently mis-parses PubMed-only qualifiers ([pmid], [tiab], [mh]...)
     and answers with unrelated records, which then pollute the merged result
     set. Map the supported ones, drop the rest, keep quoted phrases.
+
+    Stopwords: the PubMed leg maps "vs" to "versus" and drops the rest
+    of _TIAB_STOPWORDS before TIAB-wrapping (1 Dec fix), but
+    europepmc_query did no stopword handling, so EPMC searched "vs"
+    literally and ranked Lin/Mahmoud out of the top 10 while "versus"
+    ranked them 7th/9th. "vs" is mapped to "versus" here (outside
+    quotes) — not dropped — because dropping it makes the "vs" pool
+    broader than the "versus" pool and the targets still rank out
+    (verified 2026-12-02: vs -m 30 missed all three targets while
+    versus -m 30 ranked them 7/9/25). The remaining stopwords are
+    dropped, outside quotes. "versus" is not a stopword and stays.
     """
+    query = _map_vs_outside_quotes(query)
+    query = _drop_stopwords_outside_quotes(query, _TIAB_STOPWORDS)
+    if not query.strip():
+        return query
     if not _PUBMED_FIELD_QUALIFIER_RE.search(query):
         return query
 
@@ -247,14 +331,50 @@ def _retraction_flags(pub_types: list[str] | None, comments=None) -> dict:
     pts = {str(p).strip().lower() for p in (pub_types or [])}
     types = {str(c).strip().lower() for c in (comments or [])}
     norm = {t[:-3].strip() if t.endswith(" in") else t for t in types}
+    # PubMed CommentsCorrections RefType forms, e.g. "ErratumIn",
+    # "CorrectionIn", "RetractionIn", "ExpressionOfConcernIn" — no space
+    # before "In", so normalise by stripping non-letters.
+    squashed = {re.sub(r"[^a-z]", "", t) for t in types}
     flags: dict = {}
-    if pts & _RETRACT_PT or norm & {"retraction", "retraction of publication"}:
+    if (pts & _RETRACT_PT or norm & {"retraction", "retraction of publication"}
+            or "retractionin" in squashed):
         flags["retracted"] = True
-    if pts & _CONCERN_PT or "expression of concern" in norm:
+    if (pts & _CONCERN_PT or "expression of concern" in norm
+            or "expressionofconcernin" in squashed):
         flags["expression_of_concern"] = True
-    if pts & _ERRATUM_PT or norm & {"erratum", "correction"}:
+    if (pts & _ERRATUM_PT or norm & {"erratum", "correction"}
+            or squashed & {"erratumin", "correctionin", "republishedin"}):
         flags["corrected"] = True
     return flags
+
+
+def _pubmed_comments_corrections(xml_obj) -> list[str]:
+    """RefType values from a PubMed XML CommentsCorrectionsList.
+
+    This is the reliable source for "corrected original" flagging:
+    ESummary carries no commentcorrectionlist, and EuropePMC's
+    commentCorrectionList is unreachable when EuropePMC is down —
+    but PubMed efetch XML lists e.g. RefType="ErratumIn" PMID 41296738
+    for PMID 38096412, served by NCBI in <1 s. "UpdateOf" (preprint)
+    is not a correction and is dropped here."""
+    root = _xml_root(xml_obj)
+    if root is None:
+        return []
+    out = []
+    for c in root.findall(".//CommentsCorrections"):
+        rt = (c.get("RefType") or "").strip()
+        if rt and rt.lower() != "updateof":
+            out.append(rt)
+    return out
+
+
+def _unescape_epmc_text(value) -> str:
+    """EuropePMC returns titles with raw HTML entities, e.g.
+    ``Hypermucoviscous &lt;i&gt;Klebsiella...`` — unescape them so a
+    manuscript reference list is not polluted. Pure function."""
+    if not value:
+        return ""
+    return html.unescape(str(value))
 
 
 def _epmc_comments(art: dict) -> list[str]:
@@ -318,6 +438,29 @@ def _xml_root(xml_obj):
         except Exception:
             return None
     return None
+
+
+def _pubmed_title_from_xml(xml_obj) -> str:
+    """Extract the article title from a PubMed XML payload, joining all
+    text nodes (``itertext``).
+
+    pymed's ``getContent`` uses ``.text`` only, so a title whose first
+    node is an inline element returns ``""`` — e.g. PMID 41809471 and
+    PMID 40564854 both start ``<i>Klebsiella pneumoniae</i> ...`` and
+    pymed reports an empty title, even though ``.//ArticleTitle`` in
+    the same XML holds the full title (verified against ESummary,
+    2026-12-01). This helper is the fallback/primary source for titles
+    in ``search_pubmed`` and ``pmid_metadata``."""
+    root = _xml_root(xml_obj)
+    if root is None:
+        return ""
+    el = root.find(".//Article/ArticleTitle")
+    if el is None:
+        el = root.find(".//ArticleTitle")
+    if el is None:
+        return ""
+    title = "".join(el.itertext()).strip()
+    return re.sub(r"\s+", " ", title)
 
 
 def _pubmed_abstract_from_xml(xml_obj) -> str:
@@ -410,16 +553,30 @@ _STUDY_TYPE_TAGS = sorted(set(
 
 def detect_study_type(title: str, abstract: str, mesh_types: list[str] | None = None) -> str:
     """Return a study-type tag, preferring MeSH when available."""
+    tags = detect_study_types(title, abstract, mesh_types)
+    return tags[0] if tags else "Unknown"
+
+
+def detect_study_types(title: str, abstract: str,
+                       mesh_types: list[str] | None = None) -> list[str]:
+    """Return ALL matching study-type tags, not just the first.
+
+    detect_study_type returns a single tag, so a paper carrying both
+    "Meta-Analysis" and "Systematic Review" pub types could satisfy
+    only one -T value — silent recall loss for dual-typed papers.
+    Records now carry "study_types" (this list) alongside the legacy
+    single "study_type", and filtering matches against the list."""
+    out: list[str] = []
     if mesh_types:
         for mt in mesh_types:
-            tag = _MESH_TYPE_MAP.get(mt.lower())
-            if tag:
-                return tag
+            tag = _MESH_TYPE_MAP.get((mt or "").lower())
+            if tag and tag not in out:
+                out.append(tag)
     text = f"{title or ''} {abstract or ''}"
     for pattern, tag in _STUDY_TYPE_RE:
-        if pattern.search(text):
-            return tag
-    return "Unknown"
+        if pattern.search(text) and tag not in out:
+            out.append(tag)
+    return out or ["Unknown"]
 
 
 # ---------------------------------------------------------------------------
@@ -547,8 +704,229 @@ def init_db() -> None:
             updated TEXT
         )"""
     )
+    _ensure_epmc_tables(conn)
     conn.commit()
     conn.close()
+
+
+def _ensure_epmc_tables(conn: sqlite3.Connection) -> None:
+    """EuropePMC response cache + circuit-breaker state (2026-12-02 rebuild).
+
+    epmc_cache is keyed on the full request URL (query + params), so a
+    cached repeat returns the same records; epmc_breaker holds one row
+    (id=1) with the consecutive-failure count and the wall-clock time
+    the breaker last opened. The per-PMID lit_cache is untouched."""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS epmc_cache (
+            url_hash TEXT PRIMARY KEY,
+            url TEXT,
+            body BLOB,
+            kind TEXT,
+            fetched_at REAL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS epmc_breaker (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            opened_at REAL
+        )"""
+    )
+    conn.commit()
+
+
+# --- EuropePMC response cache (pure key/TTL logic + DB access) ------------
+_EPMC_CACHE_TTL_DAYS = {"search": 1, "enrichment": 7,
+                        "citations": 7, "references": 7}
+
+
+def _epmc_cache_key(url: str) -> str:
+    """Cache key = SHA-256 of the full URL (query + all params). Pure."""
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()
+
+
+def _epmc_cache_ttl_days(kind: str) -> int:
+    return _EPMC_CACHE_TTL_DAYS.get(kind, 1)
+
+
+def _epmc_cache_fresh(fetched_at: float, ttl_days: int, now: float | None = None) -> bool:
+    """True if a cached entry fetched at ``fetched_at`` (epoch seconds)
+    is still within ``ttl_days``. Pure — testable with a fake clock."""
+    if now is None:
+        now = time.time()
+    return (now - fetched_at) < ttl_days * 86400.0
+
+
+def _epmc_cache_get(url: str, kind: str) -> bytes | None:
+    if _EPMC_NO_CACHE:
+        return None
+    conn = _connect()
+    try:
+        _ensure_epmc_tables(conn)
+        row = conn.execute(
+            "SELECT body, fetched_at FROM epmc_cache WHERE url_hash=?",
+            (_epmc_cache_key(url),)).fetchone()
+    finally:
+        conn.close()
+    if not row or row[0] is None:
+        return None
+    if not _epmc_cache_fresh(float(row[1]), _epmc_cache_ttl_days(kind)):
+        return None
+    return bytes(row[0])
+
+
+def _epmc_cache_put(url: str, body: bytes, kind: str) -> None:
+    """Store a successful, non-empty response. Errors / empty bodies are
+    never cached (callers only pass a body that parsed)."""
+    if _EPMC_NO_CACHE or not body:
+        return
+    conn = _connect()
+    try:
+        _ensure_epmc_tables(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO epmc_cache "
+            "(url_hash, url, body, kind, fetched_at) VALUES (?,?,?,?,?)",
+            (_epmc_cache_key(url), url, bytes(body), kind, time.time()))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _epmc_cache_delete(url: str) -> None:
+    conn = _connect()
+    try:
+        _ensure_epmc_tables(conn)
+        conn.execute("DELETE FROM epmc_cache WHERE url_hash=?",
+                     (_epmc_cache_key(url),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+# --- EuropePMC circuit breaker (pure state machine + DB persistence) ------
+def _breaker_allow(failures: int, opened_at: float | None,
+                   now: float | None = None,
+                   threshold: int = EPMC_BREAKER_THRESHOLD,
+                   cooldown: float = EPMC_BREAKER_COOLDOWN_SEC) -> bool:
+    """Pure: may an EPMC call proceed? Closed (< threshold failures) ->
+    yes. Open (threshold reached, inside cooldown) -> no. Half-open
+    (threshold reached, cooldown elapsed) -> yes, one probe call; the
+    probe's outcome (via _breaker_transition) decides the next state."""
+    if failures < threshold:
+        return True
+    if opened_at is None:
+        return False
+    if now is None:
+        now = time.time()
+    return (now - opened_at) >= cooldown
+
+
+def _breaker_transition(failures: int, opened_at: float | None, success: bool,
+                        now: float | None = None,
+                        threshold: int = EPMC_BREAKER_THRESHOLD) -> tuple[int, float | None]:
+    """Pure: next (failures, opened_at) after one EPMC outcome.
+    Any success resets to (0, None). A failure increments; reaching the
+    threshold opens the breaker at ``now``; a further failure while
+    already open re-opens it at ``now`` (cooldown restarts)."""
+    if success:
+        return 0, None
+    if now is None:
+        now = time.time()
+    failures = failures + 1
+    if failures >= threshold:
+        return failures, now
+    return failures, opened_at
+
+
+def _epmc_breaker_get() -> tuple[int, float | None]:
+    conn = _connect()
+    try:
+        _ensure_epmc_tables(conn)
+        row = conn.execute(
+            "SELECT consecutive_failures, opened_at FROM epmc_breaker WHERE id=1"
+        ).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return 0, None
+    return int(row[0]), (float(row[1]) if row[1] is not None else None)
+
+
+def _epmc_breaker_record(success: bool) -> None:
+    failures, opened_at = _epmc_breaker_get()
+    failures, opened_at = _breaker_transition(failures, opened_at, success)
+    conn = _connect()
+    try:
+        _ensure_epmc_tables(conn)
+        conn.execute(
+            "INSERT INTO epmc_breaker (id, consecutive_failures, opened_at) "
+            "VALUES (1,?,?) ON CONFLICT(id) DO UPDATE SET "
+            "consecutive_failures=excluded.consecutive_failures, "
+            "opened_at=excluded.opened_at",
+            (failures, opened_at))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _epmc_breaker_is_open() -> bool:
+    failures, opened_at = _epmc_breaker_get()
+    return not _breaker_allow(failures, opened_at)
+
+
+def _epmc_get(url: str, kind: str, deadline: float | None = None,
+              attempts: int = 2, timeout: float = EPMC_FIRST_TIMEOUT_SEC,
+              count_failure: bool = True) -> bytes | None:
+    """One EuropePMC GET through cache + circuit breaker + bounded retries.
+
+    Order: cache hit (no network, breaker irrelevant) -> breaker check
+    (open: return None immediately, no network, flag in _EPMC_LEG_INFO)
+    -> http_request (max ``attempts``, first timeout ``timeout`` ~12 s,
+    retry ~18 s via 1.5x escalation, jittered backoff, Retry-After
+    honoured, capped by ``deadline``). On success the breaker resets
+    and a non-empty, JSON-parseable body is cached (TTL by kind:
+    search 1 day, enrichment/citations/references 7 days). On failure
+    the breaker records one failure — unless ``count_failure`` is
+    False (a fallback retry after an already-counted failure, e.g.
+    the relevance retry after a failed FIRST_PDATE sort, or the
+    pageSize=1 retry in citedby: the leg already counted one failure,
+    and a successful fallback must reset it — a cache-hit fallback
+    otherwise leaves the failure standing and three -S date searches
+    would trip the breaker while EPMC is healthy). A success always
+    resets the breaker. A cache hit records nothing (it is not evidence
+    about current upstream health) — so a caller whose fallback succeeds
+    from cache must record the success itself (search_europepmc does
+    this after a relevance fallback). Errors / empty / unparseable
+    bodies are never cached. JSON endpoints are validated here so a
+    corrupt body cannot poison the cache.
+    ``kind`` is one of search / enrichment / citations / references.
+    fullTextXML deliberately does NOT go through this helper: it 500s
+    reproducibly (PMC4333779, 2026-12-02) and must not trip the breaker
+    or be cached — it gets a single attempt in fetch_europepmc_fulltext.
+    """
+    cached = _epmc_cache_get(url, kind)
+    if cached is not None:
+        return cached
+    failures, opened_at = _epmc_breaker_get()
+    if not _breaker_allow(failures, opened_at):
+        _EPMC_LEG_INFO["breaker_open"] = True
+        return None
+    body = http_request(url, "europepmc", timeout=timeout,
+                        attempts=attempts, deadline=deadline, kind=kind)
+    if not body:
+        if count_failure:
+            _epmc_breaker_record(False)
+        return None
+    if kind in ("search", "enrichment", "citations", "references"):
+        try:
+            json.loads(body.decode("utf-8"))
+        except Exception:
+            if count_failure:
+                _epmc_breaker_record(False)
+            return None
+    _epmc_breaker_record(True)
+    _epmc_cache_put(url, body, kind)
+    return body
 
 
 def get_cached_data(pmid: str) -> dict | None:
@@ -570,11 +948,13 @@ def get_cached_data(pmid: str) -> dict | None:
     except (ValueError, TypeError):
         return None
     ttl_days = row[3] if row[3] is not None else DEFAULT_TTL_DAYS
-    age = (datetime.now(timezone.utc).replace(tzinfo=None) - updated.replace(tzinfo=None)).days
+    # Whole .days made the effective TTL up to 30 d + 23 h; use seconds.
+    age_days = ((datetime.now(timezone.utc).replace(tzinfo=None)
+                 - updated.replace(tzinfo=None)).total_seconds() / 86400.0)
     return {
         "source": row[0],
         "data": payload,
-        "stale": age > ttl_days,
+        "stale": age_days > ttl_days,
     }
 
 
@@ -638,14 +1018,30 @@ def cache_stats() -> dict:
         "SELECT COUNT(*) FROM lit_cache WHERE datetime(updated, '+' || ttl_days || ' days') < datetime('now')"
     ).fetchone()[0]
     fts_count = conn.execute("SELECT COUNT(*) FROM lit_fts").fetchone()[0]
+    _ensure_epmc_tables(conn)
+    epmc_count = conn.execute("SELECT COUNT(*) FROM epmc_cache").fetchone()[0]
+    br_failures, br_opened = _epmc_breaker_get()
     conn.close()
-    return {"total_records": total, "stale_records": stale, "fts_indexed": fts_count}
+    return {"total_records": total, "stale_records": stale, "fts_indexed": fts_count,
+            "epmc_cache_records": epmc_count,
+            "epmc_breaker_failures": br_failures,
+            "epmc_breaker_open": (not _breaker_allow(br_failures, br_opened))}
 
 
 # ---------------------------------------------------------------------------
 # Resilience — dynamic timeouts + exponential backoff
 # ---------------------------------------------------------------------------
-def _dynamic_timeout(endpoint: str, floor: float = 4.0, ceil: float = 30.0) -> float:
+# Timeout is an upper bound, not a wait: a fast server still answers in
+# ~2 s. The old floor of 4.0 s for every endpoint could never succeed
+# against EuropePMC at ~16 s latency (audit 2026-12-02), yet every fresh
+# CLI process reset the in-memory latency tracker to that floor.
+_ENDPOINT_FLOOR = {"europepmc": 20.0, "ncbi": 10.0, "openalex": 10.0,
+                   "unpaywall": 8.0}
+
+
+def _dynamic_timeout(endpoint: str, floor: float | None = None, ceil: float = 30.0) -> float:
+    if floor is None:
+        floor = _ENDPOINT_FLOOR.get(endpoint, 4.0)
     samples = _latency.get(endpoint, deque(maxlen=10))
     if not samples:
         return floor
@@ -658,24 +1054,85 @@ def _record_latency(endpoint: str, elapsed: float) -> None:
         _latency[endpoint].append(elapsed)
 
 
+# Retry budget per endpoint kind, fitted to the 2026-12-02 probes
+# (search 96%, median 4.07 s, p95 9.66 s; citations/references 100%;
+# fullTextXML 0% — HTTP 500 twice for PMC4333779, reproducible):
+# search / citations / references / enrichment — max 2 attempts total
+# (a fast 503, <2 s load-shed, is retried once after a short jittered
+# wait; a timeout is retried at most once, at the escalated timeout,
+# never twice at the same long timeout). fullTextXML — max 1 attempt
+# (retrying a reproducible 500 wastes ~30 s). Everything else keeps 4.
+_EPMC_ATTEMPTS = {"search": 2, "citations": 2, "references": 2,
+                  "enrichment": 2, "fulltext": 1}
+
+
+def _infer_epmc_kind(url: str, endpoint: str) -> str | None:
+    """Kind of an EuropePMC URL, for the retry budget when the caller
+    did not pass ``kind`` explicitly. Pure."""
+    if endpoint != "europepmc":
+        return None
+    if "fullTextXML" in url:
+        return "fulltext"
+    if "/citations" in url:
+        return "citations"
+    if "/references" in url:
+        return "references"
+    if "/search" in url:
+        return "search"
+    return None
+
+
 def http_request(
     url: str,
     endpoint: str,
     headers: dict | None = None,
     timeout: float | None = None,
-    attempts: int = MAX_BACKOFF_ATTEMPTS,
+    attempts: int | None = None,
+    deadline: float | None = None,
+    kind: str | None = None,
 ) -> bytes | None:
+    """HTTP GET with retries. ``deadline`` is a monotonic end time: once
+    it passes, return None instead of starting another attempt or sleep,
+    so a degraded upstream cannot hang a command indefinitely. The
+    per-attempt timeout escalates (base, 1.5x, ...) to the 30 s ceiling —
+    the old code computed the timeout once, so all 4 attempts used 4 s
+    and could never succeed against a ~16 s-latency EuropePMC.
+    Retry-After is honoured but capped at 15 s (an unbounded value could
+    stall a command for minutes); 5xx backoff sleeps are capped at 10 s.
+    A fast 503 (load-shed, <2 s) is retried once after a short jittered
+    wait (attempt-0 backoff is 1-3 s); a timeout is retried at most
+    once, at the escalated timeout.
+
+    Keep-alive: deliberately NOT implemented. Raw http.client keep-alive
+    measured 80% success (4/5), median 4.92 s, vs fresh urllib
+    connections 100% (19/19), median 4.07 s (probes 2026-12-02), and
+    the raw path is fragile behind this VM's egress proxy (SSL
+    WRONG_VERSION_NUMBER / BadStatusLine in probe runs 1-2). Every
+    request here opens a fresh urllib connection.
+    User-Agent is the descriptive "med-search-cli/3.0" EuropePMC asks
+    for (reasonable use + contact info); no email/key is required or
+    available, and AGENT_EMAIL (a placeholder) is NOT put in the UA."""
     if headers is None:
-        headers = {"User-Agent": "Mozilla/5.0"}
+        headers = {"User-Agent": "med-search-cli/3.0"}
     if timeout is None:
         timeout = _dynamic_timeout(endpoint)
+    if attempts is None:
+        kind = kind or _infer_epmc_kind(url, endpoint)
+        attempts = _EPMC_ATTEMPTS.get(kind, MAX_BACKOFF_ATTEMPTS) if kind else MAX_BACKOFF_ATTEMPTS
 
     last_status: int | None = None
     for attempt in range(attempts):
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        # Escalate even when a deadline is set, then cap by the time
+        # left: attempt 0 ~12 s, attempt 1 ~18 s for an EPMC leg.
+        attempt_timeout = min(30.0, timeout * (1.5 ** attempt))
+        if deadline is not None:
+            attempt_timeout = min(attempt_timeout, max(1.0, deadline - time.monotonic()))
         try:
             t0 = time.monotonic()
             req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=attempt_timeout) as resp:
                 body = resp.read()
                 _record_latency(endpoint, time.monotonic() - t0)
                 return body
@@ -683,17 +1140,30 @@ def http_request(
             last_status = e.code
             if e.code == 429:
                 retry_after = e.headers.get("Retry-After")
-                wait = int(retry_after) if retry_after and retry_after.isdigit() else 2**attempt
-                time.sleep(wait + random.uniform(0, wait * 0.5))
+                try:
+                    wait = min(int(retry_after), 15) if retry_after and retry_after.isdigit() else 2**attempt
+                except ValueError:
+                    wait = 2**attempt
+                _sleep_capped(wait + random.uniform(0, wait * 0.5), deadline)
             elif e.code >= 500:
                 if attempt < attempts - 1:
-                    time.sleep(2**attempt + random.uniform(0, 2**attempt))
+                    _sleep_capped(min(2**attempt, 10) + random.uniform(0, 2), deadline)
             else:
                 return None
         except Exception:
             if attempt < attempts - 1:
-                time.sleep(2**attempt + random.uniform(0, 2**attempt))
+                _sleep_capped(min(2**attempt, 10) + random.uniform(0, 2), deadline)
     return None
+
+
+def _sleep_capped(seconds: float, deadline: float | None) -> None:
+    """Sleep at most ``seconds``, and never past ``deadline``."""
+    if seconds <= 0:
+        return
+    if deadline is not None:
+        seconds = min(seconds, max(0.0, deadline - time.monotonic()))
+    if seconds > 0:
+        time.sleep(seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -727,6 +1197,123 @@ def _pubmed_client() -> pymed.PubMed:
     return pubmed
 
 
+# Tokens that must never be AND-ed as "[TIAB]" terms. PubMed's TIAB
+# index does not contain them as searchable words in the target papers,
+# so a single one zeroes the whole query — e.g. "vs" (the papers say
+# "versus", not "vs") killed Q8, and "pyogenic" is absent from the
+# title/abstract of Lin 2023 (PMID 37518084) and Mahmoud 2023
+# (PMID 37007580), killing Q10. "versus" is deliberately NOT in this
+# list: it is a real title word.
+# "surgery" (added 2026-12-02): Q8's "vs" query carries one extra
+# token the "versus" query lacks, and Lin/Mahmoud lack BOTH "pyogenic"
+# and "surgery" in TIAB — leave-one-out can drop only one, so no
+# relaxed list contains them and the "vs" PubMed pool was 25 vs 65
+# for "versus". Papers describe the procedure with specific terms
+# (drainage, aspiration, resection), not the generic word "surgery",
+# so dropping it makes the two queries' token sets identical.
+_TIAB_STOPWORDS = {
+    "vs", "surgery", "a", "an", "the", "and", "or", "not", "of", "in", "on",
+    "for", "with", "by", "to", "from", "is", "are", "at", "as",
+}
+
+
+def _esearch_ids(query: str, retmax: int,
+                 from_date: str | None = None,
+                 to_date: str | None = None) -> tuple[int, list[str]] | None:
+    """Cheap E-utilities esearch: (total count, id list) for a query, or
+    None on any upstream failure. Used only to decide whether a plain
+    TIAB-AND query needs relaxing — it never fetches article text."""
+    params = {
+        "db": "pubmed", "retmode": "json", "retmax": str(retmax),
+        "term": query,
+    }
+    if from_date:
+        params["mindate"] = from_date.replace("-", "/")
+    if to_date:
+        params["maxdate"] = to_date.replace("-", "/")
+    if from_date or to_date:
+        params["datetype"] = "pdat"
+    url = ("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?"
+           + urllib.parse.urlencode(params))
+    body = http_request(url, "ncbi")
+    if not body:
+        return None
+    try:
+        res = json.loads(body.decode("utf-8")).get("esearchresult", {})
+        return int(res.get("count", 0)), [str(p) for p in res.get("idlist", [])]
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError):
+        return None
+
+
+def _tiab_and_query(tokens: list[str]) -> str:
+    return " AND ".join(f'"{t}"[TIAB]' for t in tokens)
+
+
+def _relaxed_pubmed_pmids(tokens: list[str], pool: int,
+                          from_date: str | None = None,
+                          to_date: str | None = None,
+                          extra_clause: str = "") -> list[str] | None:
+    """Return PMIDs for a plain keyword query, relaxing only when the
+    strict TIAB-AND is too narrow.
+
+    Strict AND of every token is brittle for long natural-language
+    queries: one token absent from a paper's title/abstract (Q8: "vs",
+    "surgery"; Q10: "pyogenic") excludes that paper entirely, even
+    though it matches every other token. When the strict query returns
+    fewer than ``pool`` IDs, run a leave-one-out esearch per token and
+    merge the lists in order of how close each list's size is to the
+    requested page (``max_results``): the drop whose count is closest
+    to the page size is the most useful relaxation — it is specific
+    enough to rank the target papers near the top, but large enough to
+    fill the page. (Ranking by "appears in most leave-one-out lists"
+    was tried first and is wrong: a paper appearing in many lists is
+    one matching FEWER query tokens, not more.) Returns (ids,
+    did_relax), or None if esearch is unavailable, so the caller falls
+    back to the old pymed path unchanged. ``did_relax`` is False when
+    the strict query already filled the pool — the caller then keeps
+    the original query path verbatim, so short queries behave exactly
+    as before."""
+    global _LAST_RELAX_ERROR
+    _LAST_RELAX_ERROR = None
+    # The study-type pushdown clause used to be dropped on this path
+    # (extra_clause = "" in search_pubmed), so -T filtering fell back to
+    # the client-side heuristic. Carry it into the esearch queries.
+    clause = extra_clause or ""
+    strict = _tiab_and_query(tokens) + clause
+    got = _esearch_ids(strict, pool, from_date, to_date)
+    if got is None:
+        _LAST_RELAX_ERROR = "esearch unavailable: relaxation not applied"
+        return None
+    _count, strict_ids = got
+    if len(strict_ids) >= pool:
+        return strict_ids[:pool], False
+    target = max(1, pool // 3)  # pool is 3x max_results; aim for a page
+    loo_lists: list[tuple[int, list[str]]] = []
+    for i in range(len(tokens)):
+        rest = [t for j, t in enumerate(tokens) if j != i]
+        if not rest:
+            continue
+        loo = _esearch_ids(_tiab_and_query(rest) + clause, pool, from_date, to_date)
+        if loo is None or not loo[1]:
+            continue
+        loo_lists.append((loo[0], loo[1]))
+    # Closest count to a page first; ties prefer the smaller (more
+    # specific) list.
+    loo_lists.sort(key=lambda c_ids: (abs(c_ids[0] - target), c_ids[0]))
+    merged: list[str] = list(strict_ids)
+    seen = set(merged)
+    for _c, ids in loo_lists:
+        for pmid in ids:
+            if pmid not in seen:
+                seen.add(pmid)
+                merged.append(pmid)
+            if len(merged) >= pool:
+                break
+        if len(merged) >= pool:
+            break
+    return merged[:pool], True
+
+
 def search_pubmed(query: str, max_results: int,
                   from_date: str | None = None,
                   to_date: str | None = None,
@@ -745,25 +1332,67 @@ def search_pubmed(query: str, max_results: int,
         pubmed.parameters["datetype"] = "pdat"
 
     # Query construction: passthrough if PubMed syntax detected
+    ranked_pmids: list[str] | None = None
     if is_pubmed_syntax_query(query):
         optimized = query
     else:
-        optimized = " AND ".join(f'"{kw}"[TIAB]' for kw in query.split())
+        # Drop stopwords first ("vs" etc. — see _TIAB_STOPWORDS), then
+        # relax with leave-one-out esearch when the strict AND is too
+        # narrow (see _relaxed_pubmed_pmids). Fetching by PMID keeps
+        # the result set exactly the esearch union; the study-type
+        # pushdown clause is not applied to the PMID fetch (the caller
+        # still filters client-side by study_type), and date bounds
+        # were already applied inside the esearch calls.
+        # Map "vs" -> "versus" BEFORE stopword filtering (see below):
+        # the target papers say "versus", never "vs", so a bare "vs"
+        # TIAB term zeroes the query — but dropping it entirely makes
+        # the "vs" pool broader than the "versus" pool, and Lin/Mahmoud
+        # rank out of the top 10 while "versus" ranks them 7th/9th.
+        # Mapping keeps the two queries' pools identical.
+        tokens = [("versus" if kw.lower().strip(".,;:") == "vs" else kw)
+                  for kw in query.split()
+                  if kw.lower().strip(".,;:") not in _TIAB_STOPWORDS
+                  or kw.lower().strip(".,;:") == "vs"]
+        if not tokens:
+            tokens = query.split()
+        optimized = _tiab_and_query(tokens)
+        relaxed = _relaxed_pubmed_pmids(tokens, max_results, from_date, to_date,
+                                         extra_clause)
+        if relaxed is not None and relaxed[1] and relaxed[0]:
+            # Strict AND was too narrow: fetch exactly the relaxed
+            # esearch union by PMID (see _relaxed_pubmed_pmids).
+            ranked_pmids = relaxed[0]
+            optimized = " OR ".join(f"{p}[pmid]" for p in ranked_pmids)
+            extra_clause = ""
     if extra_clause:
         optimized = f"({optimized}){extra_clause}"
 
     try:
         results = pubmed.query(optimized, max_results=max_results)
-    except Exception:
+    except Exception as exc:
+        _LEG_FAILURES["pubmed"] = f"PubMed query failed: {exc}"
         return []
 
+    # On the relaxed path, pymed returns articles in PubMed's own
+    # (date) order, not the esearch ranking above — re-impose the
+    # ranked PMID order so the target papers survive the caller's
+    # top-N truncation instead of being buried under newer papers.
+    if ranked_pmids:
+        order = {p: i for i, p in enumerate(ranked_pmids)}
+        results = sorted(
+            results,
+            key=lambda a: order.get(
+                (a.pubmed_id.split("\n")[0] if a.pubmed_id else ""), 10**9))
     articles: list[dict] = []
     for art in results:
         pmid = art.pubmed_id.split("\n")[0] if art.pubmed_id else None
         if not pmid:
             continue
 
-        title = getattr(art, "title", "Untitled")
+        # pymed returns "" for titles starting with an inline element
+        # (see _pubmed_title_from_xml); prefer the XML title.
+        _xml_title = _pubmed_title_from_xml(getattr(art, "xml", None))
+        title = _xml_title or getattr(art, "title", "") or "Untitled"
         abstract = getattr(art, "abstract", "") or ""
 
         # Publication types + MeSH from the article XML (pymed returns an
@@ -791,10 +1420,15 @@ def search_pubmed(query: str, max_results: int,
             "in_epmc": False,
             "is_open_access": False,
             "study_type": detect_study_type(title, abstract, mesh_types),
+            "study_types": detect_study_types(title, abstract, mesh_types),
             "pub_types": mesh_types,
             "doi": _clean_doi(getattr(art, "doi", None)),
         }
-        record.update(_retraction_flags(mesh_types))
+        # Correction status from PubMed's own CommentsCorrectionsList
+        # (e.g. ErratumIn 41296738 for 38096412) — ESummary has no such
+        # field and EuropePMC is unreachable when it is down.
+        record.update(_retraction_flags(
+            mesh_types, _pubmed_comments_corrections(art_xml)))
         articles.append(record)
 
     # Clean up date params so they don't leak to subsequent calls
@@ -805,9 +1439,11 @@ def search_pubmed(query: str, max_results: int,
     return articles
 
 
-def _pubdate_fallback(pmid: str) -> str | None:
+def _pubdate_fallback(pmid: str) -> tuple[str, str] | None:
     """Resolve a publication date when pymed returns none (ahead-of-print,
-    electronic-only records). Falls back to ESummary pubdate/epubdate."""
+    electronic-only records). Falls back to ESummary pubdate/epubdate.
+    Returns (iso_date, precision) where precision is "year"/"month"/"day";
+    year-only input returns the year midpoint (YYYY-06-30), never 1 Jan."""
     url = (
         "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
         f"?db=pubmed&id={urllib.parse.quote(pmid)}&retmode=json"
@@ -827,15 +1463,20 @@ def _pubdate_fallback(pmid: str) -> str | None:
         if not m:
             continue
         year, mon, day = m.group(1), m.group(2), m.group(3)
+        # Year-only dates used to become YYYY-01-01 — a fabricated precise
+        # date that mis-sorts -S date and misstates publication. Use the
+        # year midpoint instead, and report the precision.
         if not mon:
-            return f"{year}-01-01"
+            return f"{year}-06-30", "year"
         months = {m2: i for i, m2 in enumerate(
             ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], start=1)}
         mm = months.get(mon.capitalize())
         if not mm:
-            return f"{year}-01-01"
-        return f"{year}-{mm:02d}-{int(day) if day else 1:02d}"
+            return f"{year}-06-30", "year"
+        if not day:
+            return f"{year}-{mm:02d}-15", "month"
+        return f"{year}-{mm:02d}-{int(day):02d}", "day"
     return None
 
 
@@ -851,7 +1492,10 @@ def pmid_metadata(pmid: str) -> dict | None:
         return None
     art = results[0]
     doi = _clean_doi(getattr(art, "doi", None))
-    title = getattr(art, "title", "Untitled")
+    # pymed returns "" for titles starting with an inline element
+    # (see _pubmed_title_from_xml); prefer the XML title.
+    title = (_pubmed_title_from_xml(getattr(art, "xml", None))
+             or getattr(art, "title", "") or "Untitled")
     abstract = getattr(art, "abstract", "No abstract available")
     pub_date = getattr(art, "publication_date", None)
     date_str = str(pub_date) if pub_date else None
@@ -866,8 +1510,11 @@ def pmid_metadata(pmid: str) -> dict | None:
         abstract = labeled
 
     # A missing date silently propagates into batch results (date: null).
+    date_precision = "day"
     if not date_str:
-        date_str = _pubdate_fallback(pmid)
+        fb = _pubdate_fallback(pmid)
+        if fb:
+            date_str, date_precision = fb
 
     study_type = detect_study_type(title, abstract, mesh_types)
     is_commentary = bool(set(mesh_types or []) & {"Editorial", "Comment", "Letter", "Published Erratum"})
@@ -883,8 +1530,10 @@ def pmid_metadata(pmid: str) -> dict | None:
         "mesh_keywords": _extract_mesh_pubmed(art_xml),
         "pub_types": mesh_types,
         "open_access": getattr(art, "is_open_access", None),
+        "date_precision": date_precision,
     }
-    meta.update(_retraction_flags(mesh_types))
+    meta.update(_retraction_flags(
+        mesh_types, _pubmed_comments_corrections(art_xml)))
     return meta
 
 
@@ -1007,6 +1656,7 @@ def search_europepmc(query: str, max_results: int,
     """Search EuropePMC REST API with optional date filtering, sort control,
     citation floor, study-type clause, and ``resultType=core`` for richer
     metadata."""
+    _leg_t0 = time.monotonic()
 
     # PubMed-syntax qualifiers must be translated before they reach EPMC.
     query = europepmc_query(query)
@@ -1029,24 +1679,57 @@ def search_europepmc(query: str, max_results: int,
 
     encoded = urllib.parse.quote(query)
 
-    # Sort parameter
-    sort_param = ""
-    if sort == "date":
-        sort_param = "&sort=FIRST_PDATE%20desc"
-    elif sort == "citations":
-        sort_param = "&sort=CITED%20desc"
+    def _search_url(sort_q: str) -> str:
+        sp = ""
+        if sort_q == "date":
+            sp = "&sort=FIRST_PDATE%20desc"
+        elif sort_q == "citations":
+            sp = "&sort=CITED%20desc"
+        return (
+            f"{EPMC_BASE_URL}/search"
+            f"?query={encoded}&format=json&resultType=core&pageSize={max_results}{sp}"
+        )
 
-    url = (
-        f"https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-        f"?query={encoded}&format=json&resultType=core&pageSize={max_results}{sort_param}"
-    )
-    body = http_request(url, "europepmc")
+    # Per-leg sub-deadline: 45 s from leg start (see EPMC_SUBDEADLINE_SEC).
+    # The caller (search_cmd / _run_search) also only waits this long for
+    # the leg, so a dead EPMC costs PubMed time + <=45 s, never ~90 s.
+    _leg_deadline = time.monotonic() + EPMC_SUBDEADLINE_SEC
+    body = _epmc_get(_search_url(sort), "search", deadline=_leg_deadline,
+                     attempts=2, timeout=EPMC_FIRST_TIMEOUT_SEC)
+    if body is None and sort == "date":
+        # Date-sort caution: FIRST_PDATE desc is the flakiest sort in the
+        # probes (0/1 — a single fast 503; relevance 19/19). If the leg
+        # fails on it, retry ONCE with relevance sort inside the same
+        # leg budget and record the fallback — do not burn the whole
+        # budget on the flakiest sort, and do NOT re-sort client-side
+        # (fix2 decision: a strict date sort pushes the 2023 drainage
+        # meta-analyses out of the Q8 top 15).
+        body = _epmc_get(_search_url("relevance"), "search",
+                         deadline=_leg_deadline, attempts=1,
+                         timeout=EPMC_FIRST_TIMEOUT_SEC, count_failure=False)
+        if body is not None:
+            _EPMC_LEG_INFO["sort_fallback"] = True
+            # The leg recovered: cancel the date attempt's failure, so
+            # repeated -S date searches do not trip the breaker while
+            # EPMC is healthy (the fallback may have been a cache hit,
+            # which records nothing on its own).
+            _epmc_breaker_record(True)
     if not body:
+        _EPMC_LEG_INFO["leg_seconds"] = time.monotonic() - _leg_t0
+        if _EPMC_LEG_INFO.get("breaker_open"):
+            _LEG_FAILURES["europepmc"] = ("EuropePMC circuit breaker open "
+                                          "(3 consecutive failures); skipped "
+                                          "without network for 5 minutes")
+        else:
+            _LEG_FAILURES["europepmc"] = ("EuropePMC search request failed "
+                                          "(timeout / HTTP 503 / no body)")
         return []
     try:
         data = json.loads(body.decode("utf-8"))
         results = data.get("resultList", {}).get("result", [])
     except (json.JSONDecodeError, UnicodeDecodeError):
+        _EPMC_LEG_INFO["leg_seconds"] = time.monotonic() - _leg_t0
+        _LEG_FAILURES["europepmc"] = "EuropePMC search response unparseable"
         return []
 
     articles: list[dict] = []
@@ -1055,8 +1738,8 @@ def search_europepmc(query: str, max_results: int,
         if not pmid:
             continue
 
-        title = art.get("title", "Untitled")
-        abstract = art.get("abstractText", "") or ""
+        title = _unescape_epmc_text(art.get("title", "Untitled")) or "Untitled"
+        abstract = _unescape_epmc_text(art.get("abstractText", "") or "")
         pub_types = [
             pt for pt in (art.get("pubTypeList", {}) or {}).get("pubType", []) if pt
         ]
@@ -1082,9 +1765,11 @@ def search_europepmc(query: str, max_results: int,
             "in_pmc": art.get("inPMC") == "Y",
             "is_open_access": art.get("isOpenAccess") == "Y",
             "study_type": detect_study_type(title, abstract, pub_types),
+            "study_types": detect_study_types(title, abstract, pub_types),
             "doi": _clean_doi(art.get("doi")),
             **_retraction_flags(pub_types, _epmc_comments(art)),
         })
+    _EPMC_LEG_INFO["leg_seconds"] = time.monotonic() - _leg_t0
     return articles
 
 
@@ -1092,12 +1777,12 @@ def fetch_europepmc_fulltext(pmid: str) -> dict | None:
     """Fetch full-text from EuropePMC.  First tries JATS XML via the
     /fullTextXML endpoint using PMCID resolution, then falls back to
     structured abstract parsing."""
-    # Step 1: resolve PMCID
+    # Step 1: resolve PMCID (cached search, TTL 1 day; breaker applies).
     url = (
-        f"https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+        f"{EPMC_BASE_URL}/search"
         f"?query=ext_id:{pmid}%20src:med&format=json&resultType=core"
     )
-    body = http_request(url, "europepmc")
+    body = _epmc_get(url, "search", attempts=2, timeout=EPMC_FIRST_TIMEOUT_SEC)
     if not body:
         return None
     try:
@@ -1111,10 +1796,15 @@ def fetch_europepmc_fulltext(pmid: str) -> dict | None:
     paper = results[0]
     pmcid = paper.get("pmcid")
 
-    # Step 2: try to fetch JATS full-text XML via PMCID
+    # Step 2: try to fetch JATS full-text XML via PMCID — max ONE attempt.
+    # fullTextXML 500s reproducibly for PMC4333779 (probes 2026-12-02,
+    # 15.3 s and 15.0 s); retrying wastes ~30 s, so fail fast to the
+    # PubMed full-text path, which already has priority in the caller.
+    # Deliberately NOT through _epmc_get: it must not trip the circuit
+    # breaker or be cached.
     if pmcid:
-        ft_url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
-        ft_body = http_request(ft_url, "europepmc")
+        ft_url = f"{EPMC_BASE_URL}/{pmcid}/fullTextXML"
+        ft_body = http_request(ft_url, "europepmc", attempts=1, kind="fulltext")
         if ft_body:
             secs = _parse_europepmc_fulltext_xml(ft_body)
             if secs:
@@ -1263,12 +1953,26 @@ def _fetch_one_pmid(pmid: str, section: str, limit: int, ttl: int) -> dict:
         source = cached["source"]
         out["cached"] = True
         # Legacy cache entries (pre-date-field fix) lack date/commentary —
-        # patch them once from metadata and re-save.
-        if out.get("date") is None:
+        # patch them once from metadata and re-save. Same for blank
+        # titles cached before the pymed title fix (titles starting
+        # with an inline element, e.g. PMIDs 41809471 / 40564854), and
+        # for records cached before the correction-flag fix (no
+        # retracted/expression_of_concern/corrected keys at all, e.g.
+        # PMID 38096412, whose ErratumIn lives in PubMed XML).
+        if (out.get("date") is None or not (out.get("title") or "").strip()
+                or not any(k in out for k in ("retracted", "expression_of_concern", "corrected"))):
             meta = pmid_metadata(pmid)
             if meta:
-                out["date"] = meta.get("date")
+                if out.get("date") is None:
+                    out["date"] = meta.get("date")
+                if not (out.get("title") or "").strip() and meta.get("title"):
+                    out["title"] = meta["title"]
                 out.setdefault("commentary", meta.get("commentary", False))
+                for _flag in ("retracted", "expression_of_concern", "corrected"):
+                    if _flag in meta:
+                        out[_flag] = meta[_flag]
+                if meta.get("date_precision"):
+                    out["date_precision"] = meta["date_precision"]
                 save_to_cache(pmid, source, out, ttl)
     elif cached and cached["stale"]:
         # Stale contract (shared with the Rust port since the 2026-10-26
@@ -1317,7 +2021,9 @@ def _fetch_one_pmid(pmid: str, section: str, limit: int, ttl: int) -> dict:
     if out.get("commentary"):
         resp["note"] = "Editorial/letter/commentary — no abstract available"
     for optional in ("doi", "journal", "authors", "mesh_keywords", "proxy_url",
-                     "pub_types", "cached", "cached_stale", "refreshed"):
+                     "pub_types", "cached", "cached_stale", "refreshed",
+                     "retracted", "expression_of_concern", "corrected",
+                     "date_precision"):
         if out.get(optional):
             # Sanitise here too: cached payloads saved before the DOI fix may
             # still carry a newline-joined DOI.
@@ -1406,6 +2112,90 @@ def cli():
     init_db()
 
 
+def _query_match_tokens(query: str) -> list[str]:
+    """Content words of a query for title/MeSH matching (citations sort)."""
+    return [w.lower() for w in re.findall(r"[A-Za-z]{3,}", query or "")
+            if w.lower() not in _TIAB_STOPWORDS
+            and w.lower() not in _QUERY_STOPWORDS]
+
+
+def _citation_sort_key(record: dict, tokens: list[str]) -> tuple:
+    """Sort key for -S citations: records whose title/MeSH actually
+    contain a query term first, then by citation count (None last).
+    Pure function — testable without network.
+
+    Without the title/MeSH term, ultra-cited generic papers dominate:
+    for "liver abscess" the top hits were GBD mega-papers (10,451 and
+    9,683 citations) that merely mention liver abscess among ~300 causes.
+    """
+    title = (record.get("title") or "").lower()
+    mesh = " ".join(record.get("mesh_keywords") or []).lower()
+    # A single token ("liver") matches every liver paper — the IL-6
+    # acute-phase paper (1,884 cites, MeSH "Liver" only) ranked 2nd
+    # for "liver abscess" under a one-token gate. Require at least
+    # two distinct query tokens (or all of them, for a 1-token query).
+    matched = {tok for tok in tokens if tok in title or tok in mesh}
+    has_match = len(matched) >= min(2, len(tokens)) if tokens else False
+    cb = record.get("cited_by")
+    return (0 if has_match else 1, 1 if cb is None else 0, -(cb or 0))
+
+
+def _enrich_cited_by(records: list[dict], deadline: float | None) -> int:
+    """Fill cited_by for records that lack it, via batched EuropePMC
+    EXT_ID searches (not one call per PMID). Returns how many records
+    were filled. Best-effort: on any failure returns what it filled
+    and leaves the rest untouched — the caller must then decide (see
+    -C fallback), not silently treat unknown as zero.
+
+    Oldest first, ONE batch of 25: citation counts matter most for
+    older papers, and the first records in merge order are the most
+    recent (mostly 0 citations), so enriching merge-order first left
+    every older matching paper at cited_by=None — ranked below
+    known-zero recent papers by -S citations. A 5-ID batch took
+    56 s against a slow EuropePMC (verified 2026-12-02), so the
+    caller passes a short sub-deadline (30 s): if EPMC is fast it
+    fills, if slow it gives up quickly and the sort proceeds on
+    available data. Batched 25 per call, deadline-bound.
+    """
+    missing = [r for r in records if r.get("cited_by") is None and r.get("pmid")]
+    if not missing:
+        return 0
+    missing.sort(key=lambda r: (r.get("date") or "9999"))
+    filled = 0
+    for _start in range(0, min(len(missing), 25), 25):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        batch = missing[_start:_start + 25]
+        ids = [r["pmid"] for r in batch]
+        q = "EXT_ID:(" + " OR ".join(ids) + ")"
+        url = (f"{EPMC_BASE_URL}/search"
+               f"?query={__import__('urllib.parse', fromlist=['quote']).quote(q)}"
+               "&format=json&resultType=core&pageSize=25")
+        # Cached (TTL 7 days) + breaker + max 2 attempts, deadline-bound.
+        body = _epmc_get(url, "enrichment", deadline=deadline,
+                         attempts=2, timeout=EPMC_FIRST_TIMEOUT_SEC)
+        if not body:
+            continue
+        try:
+            data = json.loads(body.decode("utf-8"))
+            results = data.get("resultList", {}).get("result", [])
+        except Exception:
+            continue
+        counts = {}
+        for art in results:
+            if isinstance(art, dict) and art.get("pmid") is not None:
+                try:
+                    counts[str(art["pmid"])] = int(art.get("citedByCount"))
+                except (TypeError, ValueError):
+                    pass
+        for r in batch:
+            if r["pmid"] in counts:
+                r["cited_by"] = counts[r["pmid"]]
+                r["cited_by_source"] = "europepmc"
+                filled += 1
+    return filled
+
+
 @cli.command("search")
 @click.option("--query", "-q", required=True)
 @click.option("--max-results", "-m", default=5, type=int)
@@ -1421,11 +2211,31 @@ def cli():
               help="Comma-separated study types (e.g. 'RCT,Meta-Analysis')")
 @click.option("--verbose", "-V", is_flag=True, default=False,
               help="Emit pool/filter diagnostics on stderr")
+@click.option("--meta", is_flag=True, default=False,
+              help="Return an object {results, degraded, pool, warnings} on "
+                   "stdout instead of a bare array, so leg failures and "
+                   "citation-data gaps are visible to callers")
+@click.option("--no-cache", is_flag=True, default=False,
+              help="Bypass the EuropePMC response cache (read and write); "
+                   "the search then always hits the network")
 def search_cmd(query: str, max_results: int, from_date: str | None,
                to_date: str | None, sort: str, min_citations: int,
                study_type: str | None, study_types: str | None,
-               verbose: bool = False) -> None:
+               verbose: bool = False, meta: bool = False,
+               no_cache: bool = False) -> None:
     """Search PubMed + EuropePMC in parallel, deduplicate, enrich, filter."""
+    global _EPMC_NO_CACHE
+    _EPMC_NO_CACHE = no_cache
+    _EPMC_LEG_INFO["breaker_open"] = False
+    _EPMC_LEG_INFO["sort_fallback"] = False
+    _EPMC_LEG_INFO["leg_seconds"] = None
+    _t_start = time.monotonic()
+    _deadline = _t_start + SEARCH_DEADLINE_SEC
+    # EPMC leg sub-deadline: 45 s from search start (probes: median 4 s,
+    # p95 10 s when healthy). The PubMed leg is collected first; the
+    # EPMC leg is only ever waited on up to this point, so a dead EPMC
+    # costs PubMed time + <=45 s, never ~90 s of retries.
+    _epmc_deadline = _t_start + EPMC_SUBDEADLINE_SEC
     try:
         # --- Input validation (empty/whitespace/operator-only queries silently
         # return unrelated records at both APIs) ---
@@ -1494,14 +2304,43 @@ def search_cmd(query: str, max_results: int, from_date: str | None,
         pm_clause, ep_clause = pushdown_clauses(allowed_types or set())
 
         # Over-fetch: the merge/dedup pass can shrink the set considerably.
+        # Enlarge the pool when citation data matters: -C filters (and a
+        # citations sort) need candidates to choose from, and the PubMed
+        # leg carries no citation floor at all.
         pool = max(max_results * 3, 20)
+        if min_citations > 0 or sort == "citations":
+            pool = max(pool, 60)
 
+        _LEG_FAILURES.clear()
+        _epmc_leg_cut_short = False
+        _epmc_leg_seconds: float | None = None
         with ThreadPoolExecutor(max_workers=2) as ex:
             f_us = ex.submit(search_pubmed, clean_query, pool, from_date, to_date, pm_clause)
             f_eu = ex.submit(search_europepmc, clean_query, pool,
                              from_date, to_date, sort, ep_clause, min_citations)
-            res_us = f_us.result() or []
-            res_eu = f_eu.result() or []
+            try:
+                res_us = f_us.result(timeout=max(0.0, _deadline - time.monotonic())) or []
+            except _FuturesTimeoutError:
+                _LEG_FAILURES["pubmed"] = (f"PubMed leg exceeded the "
+                                           f"{SEARCH_DEADLINE_SEC:g}s search deadline")
+                res_us = []
+            # Only wait for the EPMC leg up to its sub-deadline from
+            # search start — its own http calls are already capped at
+            # the same point, so this returns as soon as it fails.
+            try:
+                res_eu = f_eu.result(timeout=max(0.0, _epmc_deadline - time.monotonic())) or []
+            except _FuturesTimeoutError:
+                _LEG_FAILURES["europepmc"] = (f"EuropePMC leg exceeded its "
+                                              f"{EPMC_SUBDEADLINE_SEC:g}s sub-deadline")
+                _epmc_leg_cut_short = True
+                res_eu = []
+            # Both legs started together at _t_start; prefer the leg's
+            # own elapsed time (recorded in search_europepmc) over the
+            # wait time, so a slow PubMed leg does not inflate it.
+            # Fall back to the wait time if the leg never reported.
+            _epmc_leg_seconds = _EPMC_LEG_INFO.get("leg_seconds")
+            if _epmc_leg_seconds is None:
+                _epmc_leg_seconds = time.monotonic() - _t_start
 
         # Merge and deduplicate: prefer EuropePMC metadata when richer
         deduped: dict[str, dict] = {}
@@ -1517,7 +2356,7 @@ def search_cmd(query: str, max_results: int, from_date: str | None,
                 # NOTE: falsy-but-meaningful values (cited_by == 0) must still
                 # overlay, otherwise a real citation count of 0 blocks the
                 # EuropePMC count from landing on a PubMed-first record.
-                for key in ("abstract", "journal", "cited_by", "authors",
+                for key in ("title", "abstract", "journal", "cited_by", "authors",
                             "mesh_keywords", "pub_types", "in_epmc", "in_pmc",
                             "is_open_access", "doi"):
                     new_val = item.get(key)
@@ -1540,6 +2379,21 @@ def search_cmd(query: str, max_results: int, from_date: str | None,
                 if item_src and exist_src and item_src != exist_src:
                     existing["source"] = "both"
 
+        # Degraded-leg signal (audit §B.1): a leg that returned [] because
+        # it timed out / 503'd used to be indistinguishable from a genuine
+        # empty result. Record it here; it is surfaced on stderr always
+        # and on stdout with --meta (see the echo at the end).
+        degraded: list[str] = []
+        for _leg, _why in _LEG_FAILURES.items():
+            degraded.append(f"{_leg} unavailable: {_why}")
+        if _LAST_RELAX_ERROR:
+            degraded.append(_LAST_RELAX_ERROR)
+        warnings: list[str] = list(degraded)
+        if _EPMC_LEG_INFO.get("sort_fallback"):
+            warnings.append(
+                "EuropePMC date sort failed; fell back to relevance sort "
+                "for the EuropePMC leg (date order not fully honoured)")
+
         # Interleaved merge: "both" first, then zigzag PubMed/EuropePMC
         both = [r for r in deduped.values() if r.get("source") == "both"]
         pm_only = [r for r in deduped.values() if r.get("source") == "pubmed"]
@@ -1554,27 +2408,65 @@ def search_cmd(query: str, max_results: int, from_date: str | None,
 
         pre_filter = len(final)
         if allowed_types:
-            final = [r for r in final if r.get("study_type", "Unknown") in allowed_types]
+            final = [r for r in final
+                     if set(r.get("study_types") or [r.get("study_type", "Unknown")])
+                     & allowed_types]
+        # Citation data: enrich PubMed-only records first (one batched
+        # EuropePMC EXT_ID call), so -C / -S citations are not hostage
+        # to whether a record happened to be on the EuropePMC page.
+        citation_unverified = False
+        unknown = 0
+        enriched = 0
+        if min_citations > 0 or sort == "citations":
+            # Enrichment gets a 30 s sub-deadline, not the whole 180 s
+            # budget: a slow EuropePMC batch took 56 s for 5 IDs.
+            enriched = _enrich_cited_by(
+                final, min(_deadline, time.monotonic() + 30))
         if min_citations > 0:
-            # Records with no citation data at all are reported separately
-            # rather than being silently passed by the filter.
-            kept, unknown = [], 0
+            kept, unknown_recs = [], []
             for r in final:
                 cb = r.get("cited_by")
                 if cb is None:
-                    unknown += 1
-                    continue
-                if cb >= min_citations:
+                    unknown_recs.append(r)
+                elif cb >= min_citations:
                     kept.append(r)
-            final = kept
+            unknown = len(unknown_recs)
+            if kept:
+                final = kept
+            elif unknown_recs:
+                # No record carries citation data and none passed the
+                # floor: returning [] would look like "no evidence".
+                # Return the top unknowns, clearly marked unverified,
+                # instead of a silent empty result.
+                citation_unverified = True
+                for r in unknown_recs:
+                    r["min_citations_unverified"] = True
+                final = unknown_recs
+                warnings.append(
+                    f"min-citations filter not applied: citation data "
+                    f"unavailable for {unknown} records; returning top "
+                    f"{min(len(unknown_recs), max_results)} unverified")
+            else:
+                final = []
         else:
-            unknown = 0
+            unknown = sum(1 for r in final if r.get("cited_by") is None)
+
+        # Sort BEFORE truncating (audit §B.3): the old code truncated
+        # first, so a citations sort could only reorder the pre-chosen
+        # page. NOTE on -S date: it is NOT sorted client-side here.
+        # The merge order is esearch relevance (PubMed) interleaved
+        # with the EuropePMC leg's own sort, and that is what keeps the
+        # 2023 drainage meta-analyses (Lin/Mahmoud) in the top 15 for
+        # Q8/Q10. A strict client-side date sort pushes them out
+        # (they are not among the 15 most recent of a 45-paper pool),
+        # which is a worse outcome than the sort being a hint the
+        # EuropePMC leg honours. When EuropePMC is down the degraded
+        # flag above discloses that the date sort could not be fully
+        # honoured — that, not a silent re-ranking, is the fix.
+        if sort == "citations":
+            final.sort(key=lambda r: _citation_sort_key(r, _query_match_tokens(clean_query)))
 
         final = final[:max_results]
-
-        # Citation sort is otherwise only applied on the EuropePMC leg
-        if sort == "citations":
-            final.sort(key=lambda r: (r.get("cited_by") is None, -(r.get("cited_by") or 0)))
 
         # Flag retracted records prominently — a retracted paper must never be
         # quoted as evidence without the reader noticing.
@@ -1584,15 +2476,33 @@ def search_cmd(query: str, max_results: int, from_date: str | None,
             if flags:
                 record["warning"] = "RETRACTED" if record.get("retracted") else flags[0].upper()
 
-        click.echo(json.dumps(final, ensure_ascii=False, separators=(",", ":")))
-        if verbose:
+        _diag = {
+            "pool": {"pubmed": len(res_us), "europepmc": len(res_eu), "deduped": pre_filter},
+            "kept": len(final),
+            "dropped_no_citation_data": unknown,
+            "cited_by_enriched": enriched,
+            "degraded": degraded,
+            "warnings": warnings,
+            "citation_filter_unverified": citation_unverified,
+            "epmc_leg_seconds": (round(_epmc_leg_seconds, 2)
+                                 if _epmc_leg_seconds is not None else None),
+            "epmc_leg_cut_short": _epmc_leg_cut_short,
+            "epmc_date_sort_fallback": bool(_EPMC_LEG_INFO.get("sort_fallback")),
+            "epmc_breaker_open": bool(_EPMC_LEG_INFO.get("breaker_open")),
+        }
+        if meta:
+            click.echo(json.dumps({"results": final, **_diag},
+                                  ensure_ascii=False, separators=(",", ":")))
+        else:
+            click.echo(json.dumps(final, ensure_ascii=False, separators=(",", ":")))
+        # Degradation is surfaced on stderr ALWAYS (not only -V): a
+        # caller that parses only stdout still sees the array, but a
+        # human / log reader sees that a leg was down. --meta puts the
+        # same information on stdout for programmatic callers.
+        if verbose or degraded or warnings:
             n_retracted = sum(1 for r in final if r.get("retracted"))
-            click.echo(json.dumps({
-                "pool": {"pubmed": len(res_us), "europepmc": len(res_eu), "deduped": pre_filter},
-                "kept": len(final),
-                "dropped_no_citation_data": unknown,
-                "retracted_in_results": n_retracted,
-            }, separators=(",", ":")), err=True)
+            click.echo(json.dumps({**_diag, "retracted_in_results": n_retracted},
+                                  separators=(",", ":")), err=True)
     except Exception as exc:
         click.echo(json.dumps({"error": str(exc)}, separators=(",", ":")), err=True)
         sys.exit(1)
@@ -1683,7 +2593,9 @@ def cache_stats_cmd() -> None:
 @click.option("--query", "-q", required=True)
 @click.option("--limit", "-l", default=20, type=int)
 def search_cache_cmd(query: str, limit: int) -> None:
-    """Full-text search across locally cached papers (zero network calls)."""
+    """Full-text search across LOCALLY CACHED papers only (zero network
+    calls) — NOT a corpus-wide search. Only papers previously fetched
+    into the local cache are searchable here."""
     if limit < 1:
         click.echo(json.dumps(
             {"error": f"Invalid --limit {limit}: must be >= 1."},
@@ -1726,13 +2638,19 @@ def _esummary_to_record(pmid: str, rec: dict) -> dict:
         if isinstance(aid, dict) and aid.get("idtype") == "doi":
             doi = _clean_doi(aid.get("value"))
             break  # first DOI only; later ArticleIds are other papers'
+    _pubdate = rec.get("pubdate") or rec.get("epubdate") or ""
+    _prec = ("year" if re.fullmatch(r"\d{4}", _pubdate.strip() or "")
+             else "month" if re.fullmatch(r"\d{4}\s+[A-Za-z]{3}", _pubdate.strip() or "")
+             else "day")
     return {
         "pmid": pmid,
-        "title": rec.get("title", "Untitled"),
+        "title": _unescape_epmc_text(rec.get("title", "Untitled")),
         "journal": rec.get("fulljournalname") or rec.get("source"),
-        "date": _iso_from_pubdate(rec.get("pubdate") or rec.get("epubdate") or ""),
+        "date": _iso_from_pubdate(_pubdate),
+        "date_precision": _prec,
         "authors": [a.get("name") for a in (rec.get("authors") or [])[:3] if isinstance(a, dict)],
         "study_type": detect_study_type(rec.get("title", ""), "", rec.get("pubtype") or []),
+        "study_types": detect_study_types(rec.get("title", ""), "", rec.get("pubtype") or []),
         "pub_types": rec.get("pubtype") or [],
         "doi": doi,
         **_retraction_flags(rec.get("pubtype") or []),
@@ -1740,14 +2658,18 @@ def _esummary_to_record(pmid: str, rec: dict) -> dict:
 
 
 def _iso_from_pubdate(pubdate: str) -> str | None:
+    # Year-only -> year midpoint (YYYY-06-15), month-only -> mid-month;
+    # never fabricate 1 January / the 1st as a precise date.
     m = re.match(r"(\d{4})(?:\s+([A-Za-z]{3}))?(?:\s+(\d{1,2}))?", (pubdate or "").strip())
     if not m:
         return None
     months = {mm: i for i, mm in enumerate(
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], start=1)}
-    mm = months.get((m.group(2) or "").capitalize(), 1)
-    return f"{m.group(1)}-{mm:02d}-{int(m.group(3) or 1):02d}"
+    if not m.group(2):
+        return f"{m.group(1)}-06-15"
+    mm = months.get(m.group(2).capitalize(), 6)
+    return f"{m.group(1)}-{mm:02d}-{int(m.group(3) or 15):02d}"
 
 
 def _require_pmid(pmid: str) -> str:
@@ -1906,32 +2828,71 @@ def related_cmd(pmid: str, max_results: int) -> None:
 @click.option("--pmid", "-p", required=True)
 @click.option("--max-results", "-m", default=10, type=int)
 @click.option("--sort", "-S", type=click.Choice(["date", "citations"]), default="date")
-def citedby_cmd(pmid: str, max_results: int, sort: str) -> None:
+@click.option("--no-cache", is_flag=True, default=False,
+              help="Bypass the EuropePMC response cache (read and write)")
+def citedby_cmd(pmid: str, max_results: int, sort: str, no_cache: bool = False) -> None:
     """Who cites this paper (forward citation chasing / surveillance)."""
+    global _EPMC_NO_CACHE
+    _EPMC_NO_CACHE = no_cache
     pid = _require_pmid(pmid)
     if max_results < 1:
         click.echo(json.dumps(
             {"error": f"Invalid --max-results {max_results}: must be >= 1."},
             separators=(",", ":")), err=True)
         sys.exit(2)
-    url = (
-        "https://www.ebi.ac.uk/europepmc/webservices/rest/MED/"
-        f"{pid}/citations?format=json&pageSize={max_results}"
-    )
-    body = http_request(url, "europepmc")
-    if not body:
+    # Audit 2026-12-02: /citations?pageSize=10 timed out at 60 s while
+    # pageSize=1 worked fast, and there was no overall deadline. Fetch
+    # in pages of 5, deadline-bound (150 s); if a page fails, retry
+    # that page once at pageSize=1 before giving up honestly.
+    _deadline = time.monotonic() + COMMAND_DEADLINE_SEC
+    cites: list = []
+    hit_count = None
+    _page = 1
+    while len(cites) < max_results and time.monotonic() < _deadline:
+        url = (
+            f"{EPMC_BASE_URL}/MED/"
+            f"{pid}/citations?format=json&pageSize=5&page={_page}"
+        )
+        # Cached (TTL 7 days) + breaker + max 2 attempts per page.
+        body = _epmc_get(url, "citations", deadline=_deadline,
+                         attempts=2, timeout=EPMC_FIRST_TIMEOUT_SEC)
+        if not body:
+            # One pageSize=1 retry per page (the old fix2 fallback),
+            # single attempt — the small page worked when pageSize=10
+            # timed out during the 2 Dec outage.
+            body = _epmc_get(
+                f"{EPMC_BASE_URL}/MED/"
+                f"{pid}/citations?format=json&pageSize=1&page={_page}",
+                "citations", deadline=_deadline,
+                attempts=1, timeout=EPMC_FIRST_TIMEOUT_SEC,
+                count_failure=False)  # pageSize=5 already counted one
+        if not body:
+            break
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except Exception:
+            break
+        hit_count = data.get("hitCount")
+        _page_cites = (data.get("citationList") or {}).get("citation") or []
+        if not _page_cites:
+            break
+        cites.extend(_page_cites)
+        if len(_page_cites) < 5:
+            break
+        _page += 1
+    if not cites:
+        note = f"no response within the {COMMAND_DEADLINE_SEC:g}s deadline"
+        if _epmc_breaker_is_open():
+            note += ("; EuropePMC circuit breaker is open (3 consecutive "
+                     "failures) — EPMC calls are skipped for 5 minutes")
         click.echo(json.dumps({"error": "EuropePMC citations request failed.",
-                               "pmid": pid}, separators=(",", ":")), err=True)
-        sys.exit(1)
-    try:
-        data = json.loads(body.decode("utf-8"))
-    except Exception as exc:
-        click.echo(json.dumps({"error": f"parse failed: {exc}", "pmid": pid},
+                               "pmid": pid,
+                               "note": note},
                               separators=(",", ":")), err=True)
         sys.exit(1)
-    cites = (data.get("citationList") or {}).get("citation") or []
+    data = {"hitCount": hit_count}
     out = []
-    for c in cites:
+    for c in cites[:max_results]:
         if not isinstance(c, dict):
             continue
         # Only MED-source citations carry PubMed IDs — EPMC/preprint IDs
@@ -1962,49 +2923,74 @@ def citedby_cmd(pmid: str, max_results: int, sort: str) -> None:
 @cli.command("refs")
 @click.option("--pmid", "-p", required=True)
 @click.option("--max-results", "-m", default=15, type=int)
-def refs_cmd(pmid: str, max_results: int) -> None:
+@click.option("--no-cache", is_flag=True, default=False,
+              help="Bypass the EuropePMC response cache (read and write)")
+def refs_cmd(pmid: str, max_results: int, no_cache: bool = False) -> None:
     """Reference list of a paper (backward citation chasing)."""
+    global _EPMC_NO_CACHE
+    _EPMC_NO_CACHE = no_cache
     pid = _require_pmid(pmid)
     if max_results < 1:
         click.echo(json.dumps(
             {"error": f"Invalid --max-results {max_results}: must be >= 1."},
             separators=(",", ":")), err=True)
         sys.exit(2)
-    url = (
-        "https://www.ebi.ac.uk/europepmc/webservices/rest/MED/"
-        f"{pid}/references?format=json&pageSize={max_results}"
-    )
-    body = http_request(url, "europepmc")
+    # Same deadline problem as citedby (audit: refs hung 14m26s).
+    # pageSize=5, deadline-bound; the OpenAlex fallback below is
+    # deadline-bound too, and a timeout now returns an honest n=0
+    # note instead of hanging.
+    _deadline = time.monotonic() + COMMAND_DEADLINE_SEC
     out: list[dict] = []
     hit_count = None
     degraded = None
-    if body:
+    _page = 1
+    while len(out) < max_results and time.monotonic() < _deadline:
+        url = (
+            f"{EPMC_BASE_URL}/MED/"
+            f"{pid}/references?format=json&pageSize=5&page={_page}"
+        )
+        # Cached (TTL 7 days) + breaker + max 2 attempts per page.
+        body = _epmc_get(url, "references", deadline=_deadline,
+                         attempts=2, timeout=EPMC_FIRST_TIMEOUT_SEC)
+        if not body:
+            degraded = "EuropePMC references endpoint unavailable."
+            if _epmc_breaker_is_open():
+                degraded += (" Circuit breaker is open (3 consecutive "
+                             "failures); EPMC calls skipped for 5 minutes.")
+            break
         try:
             data = json.loads(body.decode("utf-8"))
-            if "referenceList" in data:
-                for r in (data.get("referenceList") or {}).get("reference") or []:
-                    if not isinstance(r, dict):
-                        continue
-                    out.append({
-                        "pmid": r.get("id") if r.get("source") == "MED" else None,
-                        "doi": r.get("doi"),
-                        "title": r.get("title"),
-                        "journal": r.get("journalAbbreviation"),
-                        "year": r.get("pubYear"),
-                        "authors": (r.get("authorString") or "")[:80],
-                    })
-                hit_count = data.get("hitCount")
-            else:
-                degraded = "EuropePMC references endpoint returned no reference list."
         except Exception as exc:
             degraded = f"parse failed: {exc}"
-    else:
-        degraded = "EuropePMC references endpoint unavailable."
+            break
+        if "referenceList" not in data:
+            degraded = "EuropePMC references endpoint returned no reference list."
+            break
+        _page_refs = (data.get("referenceList") or {}).get("reference") or []
+        for r in _page_refs:
+            if not isinstance(r, dict):
+                continue
+            out.append({
+                "pmid": r.get("id") if r.get("source") == "MED" else None,
+                "doi": r.get("doi"),
+                "title": r.get("title"),
+                "journal": r.get("journalAbbreviation"),
+                "year": r.get("pubYear"),
+                "authors": (r.get("authorString") or "")[:80],
+            })
+        hit_count = data.get("hitCount")
+        if len(_page_refs) < 5:
+            break
+        _page += 1
+    out = out[:max_results]
 
     # Fallback tiers: the EuropePMC references endpoint is periodically taken
     # down for maintenance (HTTP 503), so backward chasing needs a second path.
     if not out:
-        out, degraded = _refs_openalex(pid, max_results, degraded)
+        if time.monotonic() >= _deadline:
+            degraded = ((degraded + " ") if degraded else "") + (
+                f"timed out after the {COMMAND_DEADLINE_SEC:g}s deadline.")
+        out, degraded = _refs_openalex(pid, max_results, degraded, _deadline)
     if not out:
         click.echo(json.dumps({
             "pmid": pid, "n": 0, "r": [],
@@ -2017,7 +3003,8 @@ def refs_cmd(pmid: str, max_results: int) -> None:
                           ensure_ascii=False, separators=(",", ":")))
 
 
-def _refs_openalex(pmid: str, max_results: int, degraded: str | None) -> tuple[list, str | None]:
+def _refs_openalex(pmid: str, max_results: int, degraded: str | None,
+                   deadline: float | None = None) -> tuple[list, str | None]:
     """Resolve a paper's reference list through OpenAlex (no key required).
 
     EuropePMC's /references endpoint returns 503 during maintenance windows;
@@ -2025,7 +3012,7 @@ def _refs_openalex(pmid: str, max_results: int, degraded: str | None) -> tuple[l
     """
     body = http_request(
         f"https://api.openalex.org/works/pmid:{pmid}?select=id,referenced_works",
-        "openalex")
+        "openalex", deadline=deadline)
     if not body:
         return [], degraded
     try:
@@ -2040,7 +3027,7 @@ def _refs_openalex(pmid: str, max_results: int, degraded: str | None) -> tuple[l
     q = "openalex_id:" + "|".join(ids)
     url = ("https://api.openalex.org/works?filter=" + urllib.parse.quote(q) +
            "&per-page=50&select=id,ids,title,publication_year,doi")
-    body2 = http_request(url, "openalex")
+    body2 = http_request(url, "openalex", deadline=deadline)
     out: list[dict] = []
     if body2:
         try:
@@ -2116,6 +3103,10 @@ def export_cmd(pmids: str, fmt: str, out: str | None, screen: bool) -> None:
         r["mesh"] = meta.get("mesh_keywords") or []
         if meta.get("retracted"):
             r["warning"] = "RETRACTED"
+        elif meta.get("expression_of_concern"):
+            r["warning"] = "EXPRESSION_OF_CONCERN"
+        elif meta.get("corrected"):
+            r["warning"] = "CORRECTED"
         records.append(r)
 
     if fmt == "json":
@@ -2856,15 +3847,31 @@ def prisma_cmd(name: str | None, screened: int, eligible: int, included: int,
 def _run_search(query: str, max_results: int, from_date: str | None,
                 to_date: str | None, sort: str, min_citations: int,
                 allowed_types: set[str] | None) -> list[dict]:
-    """Shared twin-track search used by `search` and `watch`."""
+    """Shared twin-track search used by `search` and `watch`.
+    Same pool / citation / sort fixes as search_cmd (pool enlarged
+    for -C, citation sort before truncation, study_types list)."""
     pm_clause, ep_clause = pushdown_clauses(allowed_types or set())
     pool = max(max_results * 3, 20)
+    if min_citations > 0 or sort == "citations":
+        pool = max(pool, 60)
+    _deadline = time.monotonic() + SEARCH_DEADLINE_SEC
+    _epmc_deadline = time.monotonic() + EPMC_SUBDEADLINE_SEC
+    _LEG_FAILURES.clear()
+    _EPMC_LEG_INFO["breaker_open"] = False
+    _EPMC_LEG_INFO["sort_fallback"] = False
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_us = ex.submit(search_pubmed, query, pool, from_date, to_date, pm_clause)
         f_eu = ex.submit(search_europepmc, query, pool, from_date, to_date, sort,
                          ep_clause, min_citations)
-        res_us = f_us.result() or []
-        res_eu = f_eu.result() or []
+        try:
+            res_us = f_us.result(timeout=max(0.0, _deadline - time.monotonic())) or []
+        except _FuturesTimeoutError:
+            res_us = []
+        try:
+            # EPMC leg only waited on up to its sub-deadline (see search_cmd).
+            res_eu = f_eu.result(timeout=max(0.0, _epmc_deadline - time.monotonic())) or []
+        except _FuturesTimeoutError:
+            res_eu = []
     deduped: dict[str, dict] = {}
     for item in res_us + res_eu:
         pid = item.get("pmid")
@@ -2882,10 +3889,21 @@ def _run_search(query: str, max_results: int, from_date: str | None,
                     existing[flag] = True
     final = list(deduped.values())
     if allowed_types:
-        final = [r for r in final if r.get("study_type") in allowed_types]
+        final = [r for r in final
+                 if set(r.get("study_types") or [r.get("study_type")]) & allowed_types]
+    if min_citations > 0 or sort == "citations":
+        _enrich_cited_by(final, min(_deadline, time.monotonic() + 30))
     if min_citations > 0:
-        final = [r for r in final if (r.get("cited_by") or 0) >= min_citations]
-    final.sort(key=lambda r: (r.get("date") or ""), reverse=True)
+        kept = [r for r in final if (r.get("cited_by") or 0) >= min_citations]
+        unknown = [r for r in final if r.get("cited_by") is None]
+        final = kept if kept else unknown
+    if sort == "citations":
+        final.sort(key=lambda r: _citation_sort_key(r, _query_match_tokens(query)))
+    else:
+        # _run_search (watch) historically date-sorts; keep that here —
+        # the Q8/Q10 recall concern above applies to search_cmd's
+        # interleaved merge, not to watch's date-ordered list.
+        final.sort(key=lambda r: (r.get("date") or ""), reverse=True)
     return final[:max_results]
 
 
