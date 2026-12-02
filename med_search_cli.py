@@ -108,6 +108,117 @@ _EPMC_LEG_INFO: dict = {"breaker_open": False, "sort_fallback": False}
 # library callers; a fresh CLI process always starts False.
 _EPMC_NO_CACHE = False
 
+# ---------------------------------------------------------------------------
+# API keys (wired 2026-12-02; see tool-tests/2026-12-02/med-search-keys-wiring)
+# ---------------------------------------------------------------------------
+# NCBI (custom.ncbi) and OpenAlex (custom.openalex) keys live in Muse's
+# Secure Vault, reachable only as ``hsurr:`` surrogates through
+# /opt/muse/skills/custom-connector-setup/bin/dynamic_credentials.py.
+# Sentinel swaps a surrogate for the real key on approved egress to the
+# registered host only (eutils.ncbi.nlm.nih.gov / api.openalex.org).
+# Resolution order for every keyed call, in _keyed_url():
+#   1. a real key in the env var (NCBI_API_KEY / OPENALEX_API_KEY) —
+#      the standalone route when the CLI runs outside Muse;
+#   2. a surrogate from the Vault (source "vault") — the Muse route;
+#   3. unauthenticated (source "none") — still works, at the no-key rate.
+# Only the *source* label is ever reported (--meta / stderr); a key or
+# surrogate value is never printed, logged, or put in a cache key.
+# Semantic Scholar: NO key yet (2026-12-02 the application form is
+# blocked: unauthenticated calls return 429, so its required checkbox
+# "I have already successfully made unauthenticated requests" cannot
+# honestly be ticked). When a key exists, wire S2_API_KEY the same way
+# as below, with credential "custom.semantic-scholar" and header
+# x-api-key — do NOT add a placeholder key here.
+OPENALEX_BASE_URL = os.getenv(
+    "MED_SEARCH_OPENALEX_BASE", "https://api.openalex.org")
+_NCBI_KEY_SOURCE = "none"
+_OPENALEX_KEY_SOURCE = "none"
+# OpenAlex enrichment stats for the current command (reset per search),
+# surfaced in --meta / stderr by search_cmd. See _openalex_enrich_citations.
+_OA_ENRICH_INFO: dict = {"filled": 0, "disagreements": 0,
+                         "retracted_flagged": 0, "cross_checked": 0}
+
+
+def _load_dynamic_credentials():
+    """Import the Vault surrogate helper, or None when unavailable
+    (standalone run outside Muse: no authd socket, no surrogate)."""
+    try:
+        import dynamic_credentials  # noqa: F401
+        return sys.modules["dynamic_credentials"]
+    except Exception:
+        pass
+    _path = "/opt/muse/skills/custom-connector-setup/bin"
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+    try:
+        import dynamic_credentials  # noqa: F401
+        return sys.modules["dynamic_credentials"]
+    except Exception:
+        return None
+
+
+def _keyed_url(url: str, *, env_name: str, credential: str,
+               allowed_hosts: list[str]) -> tuple[str, str]:
+    """Return (url with an api_key attached, source label).
+
+    ``source`` is "env" (real key from the env var), "vault" (surrogate
+    from the Secure Vault) or "none" (no key available — call proceeds
+    unauthenticated). The returned URL may contain a surrogate; callers
+    must never log it, and must never use it as a cache key."""
+    env_key = os.getenv(env_name)
+    if env_key:
+        parsed = urllib.parse.urlsplit(url)
+        query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        query.append(("api_key", env_key))
+        return (urllib.parse.urlunsplit(
+            parsed._replace(query=urllib.parse.urlencode(query))), "env")
+    dc = _load_dynamic_credentials()
+    if dc is not None:
+        try:
+            return (dc.url_with_surrogate_query_param(
+                url, credential, allowed_hosts=allowed_hosts), "vault")
+        except Exception:
+            return url, "none"
+    return url, "none"
+
+
+def _ncbi_url(url: str) -> str:
+    """Attach the NCBI key to an E-utilities URL; record the source."""
+    global _NCBI_KEY_SOURCE
+    keyed, source = _keyed_url(
+        url, env_name="NCBI_API_KEY", credential="custom.ncbi",
+        allowed_hosts=["eutils.ncbi.nlm.nih.gov"])
+    if source != "none":
+        _NCBI_KEY_SOURCE = source
+    return keyed
+
+
+def _openalex_url(url: str) -> str:
+    """Attach the OpenAlex key to an api.openalex.org URL; record source."""
+    global _OPENALEX_KEY_SOURCE
+    keyed, source = _keyed_url(
+        url, env_name="OPENALEX_API_KEY", credential="custom.openalex",
+        allowed_hosts=["api.openalex.org"])
+    if source != "none":
+        _OPENALEX_KEY_SOURCE = source
+    return keyed
+
+
+def _ncbi_api_key_value() -> tuple[str | None, str]:
+    """(key value, source) for the pymed client, which builds its own
+    E-utilities URLs. Env key first, Vault surrogate second, else none."""
+    env_key = os.getenv("NCBI_API_KEY")
+    if env_key:
+        return env_key, "env"
+    dc = _load_dynamic_credentials()
+    if dc is not None:
+        try:
+            entry = dc.dynamic_credential_entry("custom.ncbi")
+            return str(entry["surrogate"]).strip(), "vault"
+        except Exception:
+            return None, "none"
+    return None, "none"
+
 # Per-endpoint rolling latency trackers (seconds)
 _latency = {
     "ncbi": deque(maxlen=10),
@@ -745,7 +856,7 @@ def _ensure_epmc_tables(conn: sqlite3.Connection) -> None:
 
 # --- EuropePMC response cache (pure key/TTL logic + DB access) ------------
 _EPMC_CACHE_TTL_DAYS = {"search": 1, "enrichment": 7,
-                        "citations": 7, "references": 7}
+                        "citations": 7, "references": 7, "openalex": 7}
 
 
 def _epmc_cache_key(url: str) -> str:
@@ -937,6 +1048,235 @@ def _epmc_get(url: str, kind: str, deadline: float | None = None,
     _epmc_breaker_record(True)
     _epmc_cache_put(url, body, kind)
     return body
+
+
+# ---------------------------------------------------------------------------
+# OpenAlex (keyed citation source, wired 2026-12-02)
+# ---------------------------------------------------------------------------
+def _openalex_get(url: str, kind: str = "openalex",
+                  deadline: float | None = None,
+                  attempts: int = 2, timeout: float = 12.0) -> bytes | None:
+    """One OpenAlex GET: cache + key + bounded retries, no circuit breaker
+    (OpenAlex has been reliable in probes; a 429 without a key means the
+    shared no-key budget is spent, a 401 means a bad key — both are
+    returned as None, never retried into a hang). The cache key is the
+    *unkeyed* URL, so a surrogate value never lands in the cache DB.
+    ``kind`` is "openalex" (TTL 7 days) unless the caller says otherwise.
+    Errors / empty / unparseable bodies are never cached."""
+    cached = _epmc_cache_get(url, kind)
+    if cached is not None:
+        return cached
+    keyed = _openalex_url(url)
+    body = http_request(keyed, "openalex", timeout=timeout,
+                        attempts=attempts, deadline=deadline)
+    if not body:
+        return None
+    try:
+        json.loads(body.decode("utf-8"))
+    except Exception:
+        return None
+    _epmc_cache_put(url, body, kind)
+    return body
+
+
+def _openalex_parse_works(payload: dict) -> dict[str, dict]:
+    """Parse a decoded OpenAlex /works list response into
+    {pmid: {openalex_id, cited_by_count, is_retracted, title,
+    referenced_works}}. Pure — testable without network. A work with no
+    PMID in its ids is skipped: it cannot be joined to a PubMed record."""
+    out: dict[str, dict] = {}
+    if not isinstance(payload, dict):
+        return out
+    for w in payload.get("results", []) or []:
+        if not isinstance(w, dict):
+            continue
+        ids = w.get("ids") or {}
+        pmid_url = ids.get("pmid") or ""
+        pmid = str(pmid_url).rsplit("/", 1)[-1] if pmid_url else ""
+        if not pmid.isdigit():
+            continue
+        try:
+            cited = w.get("cited_by_count")
+            cited = int(cited) if cited is not None else None
+        except (TypeError, ValueError):
+            cited = None
+        out[pmid] = {
+            "openalex_id": str(w.get("id") or "").rsplit("/", 1)[-1] or None,
+            "cited_by_count": cited,
+            "is_retracted": bool(w.get("is_retracted")),
+            "title": w.get("title"),
+            "referenced_works": w.get("referenced_works") or [],
+        }
+    return out
+
+
+def _citation_disagreement(a: int | None, b: int | None) -> bool:
+    """True when two citation counts from different corpora disagree
+    materially. OpenAlex and EuropePMC count different corpora, so the
+    gap is systematic, not an error: for the 2026-12-02 liver-abscess
+    trio OpenAlex ran ~2.4x EuropePMC (206 vs 86, 39 vs 18, 33 vs 13).
+    A tight threshold would flag every paper and a loose one none, so
+    flag only a >=2x ratio AND an absolute gap >=10 — and keep both
+    counts on the record either way (see _openalex_enrich_citations)."""
+    if a is None or b is None or a == b:
+        return False
+    hi, lo = max(a, b), min(a, b)
+    return hi >= 2 * lo and (hi - lo) >= 10
+
+
+def _openalex_works_by_pmid(pmids: list[str],
+                            deadline: float | None = None) -> dict[str, dict]:
+    """Batch-resolve PMIDs to OpenAlex works (25 per call). Returns the
+    _openalex_parse_works dict; {} on any failure (caller falls back)."""
+    clean = [p for p in dict.fromkeys(pmids or []) if p]
+    if not clean:
+        return {}
+    out: dict[str, dict] = {}
+    for _start in range(0, len(clean), 25):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        chunk = clean[_start:_start + 25]
+        q = "pmid:" + "|".join(chunk)
+        url = (f"{OPENALEX_BASE_URL}/works?filter="
+               + urllib.parse.quote(q, safe=":|")
+               + "&per-page=25&select=id,ids,title,cited_by_count,"
+                 "is_retracted,referenced_works")
+        body = _openalex_get(url, deadline=deadline)
+        if not body:
+            continue
+        try:
+            out.update(_openalex_parse_works(json.loads(body.decode("utf-8"))))
+        except Exception:
+            continue
+    return out
+
+
+def _openalex_enrich_citations(records: list[dict],
+                               deadline: float | None = None) -> dict:
+    """Enrich records with OpenAlex citation data (batched, keyed).
+
+    * A record with no cited_by gets the OpenAlex count, source
+      "openalex" — this is the fallback that keeps -C / -S citations
+      working when EuropePMC is down, instead of returning unverified
+      records.
+    * A record that already has a EuropePMC count keeps it as cited_by
+      (EuropePMC stays primary when it is up); the OpenAlex count is
+      stored as cited_by_openalex and a material gap sets
+      citation_disagreement (see _citation_disagreement) — never a
+      silent pick between two different numbers.
+    * is_retracted from OpenAlex is a second retraction check: a paper
+      OpenAlex flags retracted is marked retracted with
+      retracted_source "openalex".
+    Returns {"filled", "disagreements", "retracted_flagged",
+    "cross_checked"} and also accumulates into _OA_ENRICH_INFO for
+    --meta. Best-effort: on any failure returns what it did."""
+    stats = {"filled": 0, "disagreements": 0,
+             "retracted_flagged": 0, "cross_checked": 0}
+    pmids = [r.get("pmid") for r in records if r.get("pmid")]
+    if not pmids:
+        return stats
+    oa = _openalex_works_by_pmid(pmids, deadline=deadline)
+    if not oa:
+        return stats
+    for r in records:
+        info = oa.get(str(r.get("pmid")))
+        if not info:
+            continue
+        stats["cross_checked"] += 1
+        oa_count = info.get("cited_by_count")
+        if oa_count is not None:
+            r["cited_by_openalex"] = oa_count
+            if r.get("cited_by") is None:
+                r["cited_by"] = oa_count
+                r["cited_by_source"] = "openalex"
+                stats["filled"] += 1
+            elif _citation_disagreement(r.get("cited_by"), oa_count):
+                r["citation_disagreement"] = True
+                stats["disagreements"] += 1
+        if info.get("is_retracted") and not r.get("retracted"):
+            r["retracted"] = True
+            r["retracted_source"] = "openalex"
+            stats["retracted_flagged"] += 1
+    for key in stats:
+        _OA_ENRICH_INFO[key] += stats[key]
+    return stats
+
+
+def _openalex_cited_by(pmid: str, max_results: int,
+                       deadline: float | None = None
+                       ) -> tuple[list[dict], int | None]:
+    """Who cites this paper, via OpenAlex (fallback for citedby when
+    EuropePMC is down). Resolves the OpenAlex work id, then pages
+    filter=cites:<id>. Returns (citer records, hit_count); ([], None)
+    on any failure. Citer records carry the same shape as the
+    EuropePMC citedby output, plus citation_source "openalex"."""
+    body = _openalex_get(
+        f"{OPENALEX_BASE_URL}/works/pmid:{pmid}?select=id",
+        deadline=deadline)
+    if not body:
+        return [], None
+    try:
+        oa_id = (json.loads(body.decode("utf-8")).get("id") or "").rsplit("/", 1)[-1]
+    except Exception:
+        return [], None
+    if not oa_id:
+        return [], None
+    out: list[dict] = []
+    hit_count: int | None = None
+    cursor = "*"
+    while len(out) < max_results:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        url = (f"{OPENALEX_BASE_URL}/works?filter=cites:{oa_id}"
+               f"&per-page=25&cursor={urllib.parse.quote(cursor, safe='')}"
+               "&select=id,ids,title,publication_year,doi,"
+               "primary_location,authorships")
+        body = _openalex_get(url, deadline=deadline)
+        if not body:
+            break
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except Exception:
+            break
+        try:
+            hit_count = int(data.get("meta", {}).get("count"))
+        except (TypeError, ValueError):
+            pass
+        for w in data.get("results", []) or []:
+            if not isinstance(w, dict):
+                continue
+            ids = w.get("ids") or {}
+            pmid_url = ids.get("pmid") or ""
+            citer_pmid = (str(pmid_url).rsplit("/", 1)[-1]
+                          if pmid_url else None)
+            loc = w.get("primary_location") or {}
+            src = loc.get("source") or {}
+            authors = []
+            for a in (w.get("authorships") or [])[:3]:
+                if isinstance(a, dict) and isinstance(a.get("author"), dict):
+                    name = a["author"].get("display_name")
+                    if name:
+                        authors.append(name)
+            out.append({
+                "pmid": citer_pmid if (citer_pmid or "").isdigit() else None,
+                "id": (citer_pmid if (citer_pmid or "").isdigit()
+                       else str(w.get("id") or "").rsplit("/", 1)[-1] or None),
+                "source": "MED" if citer_pmid else "openalex",
+                "title": w.get("title"),
+                "journal": src.get("display_name"),
+                "year": (str(w.get("publication_year"))
+                         if w.get("publication_year") else None),
+                "authors": ", ".join(authors)[:80],
+                "type": None,
+                "citation_source": "openalex",
+                "doi": _clean_doi(w.get("doi")),
+            })
+            if len(out) >= max_results:
+                break
+        cursor = (data.get("meta", {}) or {}).get("next_cursor")
+        if not cursor:
+            break
+    return out[:max_results], hit_count
 
 
 def get_cached_data(pmid: str) -> dict | None:
@@ -1201,8 +1541,10 @@ def _clean_doi(value) -> str | None:
 
 def _pubmed_client() -> pymed.PubMed:
     pubmed = pymed.PubMed(tool="AgentCLI", email=AGENT_EMAIL)
-    api_key = os.getenv("NCBI_API_KEY")
+    api_key, source = _ncbi_api_key_value()
     if api_key:
+        global _NCBI_KEY_SOURCE
+        _NCBI_KEY_SOURCE = source
         pubmed.parameters["api_key"] = api_key
     return pubmed
 
@@ -1243,8 +1585,8 @@ def _esearch_ids(query: str, retmax: int,
         params["maxdate"] = to_date.replace("-", "/")
     if from_date or to_date:
         params["datetype"] = "pdat"
-    url = ("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?"
-           + urllib.parse.urlencode(params))
+    url = _ncbi_url("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?"
+                      + urllib.parse.urlencode(params))
     body = http_request(url, "ncbi")
     if not body:
         return None
@@ -1454,7 +1796,7 @@ def _pubdate_fallback(pmid: str) -> tuple[str, str] | None:
     electronic-only records). Falls back to ESummary pubdate/epubdate.
     Returns (iso_date, precision) where precision is "year"/"month"/"day";
     year-only input returns the year midpoint (YYYY-06-30), never 1 Jan."""
-    url = (
+    url = _ncbi_url(
         "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
         f"?db=pubmed&id={urllib.parse.quote(pmid)}&retmode=json"
     )
@@ -1599,7 +1941,7 @@ def fetch_pubmed_fulltext(pmid: str) -> dict | None:
     except (json.JSONDecodeError, UnicodeDecodeError, KeyError):
         return None
 
-    fetch_url = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id={pmcid}&retmode=xml"
+    fetch_url = _ncbi_url(f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id={pmcid}&retmode=xml")
     xml_body = http_request(fetch_url, "ncbi")
     if not xml_body:
         return None
@@ -2222,6 +2564,11 @@ def _enrich_cited_by(records: list[dict], deadline: float | None) -> int:
                 r["cited_by"] = counts[r["pmid"]]
                 r["cited_by_source"] = "europepmc"
                 filled += 1
+    # OpenAlex cross-check / fallback (2026-12-02): fills cited_by for
+    # records EuropePMC left unknown (the dead-EPMC case), and records
+    # both counts + a disagreement flag for records EuropePMC did fill.
+    # Runs over all records passed in, not just the EPMC batch.
+    filled += _openalex_enrich_citations(records, deadline=deadline)["filled"]
     return filled
 
 
@@ -2258,6 +2605,8 @@ def search_cmd(query: str, max_results: int, from_date: str | None,
     _EPMC_LEG_INFO["breaker_open"] = False
     _EPMC_LEG_INFO["sort_fallback"] = False
     _EPMC_LEG_INFO["leg_seconds"] = None
+    for _k in _OA_ENRICH_INFO:
+        _OA_ENRICH_INFO[_k] = 0
     _t_start = time.monotonic()
     _deadline = _t_start + SEARCH_DEADLINE_SEC
     # EPMC leg sub-deadline: 45 s from search start (probes: median 4 s,
@@ -2492,6 +2841,13 @@ def search_cmd(query: str, max_results: int, from_date: str | None,
         # EuropePMC leg honours. When EuropePMC is down the degraded
         # flag above discloses that the date sort could not be fully
         # honoured — that, not a silent re-ranking, is the fix.
+        if _OA_ENRICH_INFO["disagreements"]:
+            warnings.append(
+                f"citation counts disagree materially between EuropePMC "
+                f"and OpenAlex for {_OA_ENRICH_INFO['disagreements']} "
+                f"record(s) (see cited_by vs cited_by_openalex); the two "
+                f"sources count different corpora, so neither number is "
+                f"wrong — cite the source with the count")
         if sort == "citations":
             final.sort(key=lambda r: _citation_sort_key(r, _query_match_tokens(clean_query)))
 
@@ -2510,6 +2866,15 @@ def search_cmd(query: str, max_results: int, from_date: str | None,
             "kept": len(final),
             "dropped_no_citation_data": unknown,
             "cited_by_enriched": enriched,
+            # Key provenance (source label only — never a key value):
+            # "env" = key in the env var, "vault" = Secure Vault
+            # surrogate, "none" = unauthenticated.
+            "ncbi_key": _NCBI_KEY_SOURCE,
+            "openalex_key": _OPENALEX_KEY_SOURCE,
+            "cited_by_openalex_filled": _OA_ENRICH_INFO["filled"],
+            "citation_disagreements": _OA_ENRICH_INFO["disagreements"],
+            "openalex_cross_checked": _OA_ENRICH_INFO["cross_checked"],
+            "openalex_retracted_flagged": _OA_ENRICH_INFO["retracted_flagged"],
             "degraded": degraded,
             "warnings": warnings,
             "citation_filter_unverified": citation_unverified,
@@ -2647,7 +3012,7 @@ def _esummary_batch(pmids: list[str]) -> dict[str, dict]:
     """Fetch ESummary records for a list of PMIDs (one HTTP call)."""
     if not pmids:
         return {}
-    url = (
+    url = _ncbi_url(
         "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
         f"?db=pubmed&id={urllib.parse.quote(','.join(pmids))}&retmode=json"
     )
@@ -2802,8 +3167,8 @@ def mesh_cmd(term: str, limit: int, exact: bool, counts: bool) -> None:
             # Hit counts validate the strategy before it is written down.
             q = urllib.parse.quote(f'"{entry.get("label", clean)}"[MeSH]')
             cbody = http_request(
-                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
-                f"?db=pubmed&term={q}&rettype=count&retmode=json", "ncbi")
+                _ncbi_url("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+                          f"?db=pubmed&term={q}&rettype=count&retmode=json"), "ncbi")
             if cbody:
                 try:
                     entry["pubmed_hits"] = int(
@@ -2826,7 +3191,7 @@ def related_cmd(pmid: str, max_results: int) -> None:
             {"error": f"Invalid --max-results {max_results}: must be >= 1."},
             separators=(",", ":")), err=True)
         sys.exit(2)
-    url = (
+    url = _ncbi_url(
         "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/elink.fcgi"
         f"?dbfrom=pubmed&db=pubmed&id={pid}&cmd=neighbor&retmode=json"
     )
@@ -2909,11 +3274,23 @@ def citedby_cmd(pmid: str, max_results: int, sort: str, no_cache: bool = False) 
         if len(_page_cites) < 5:
             break
         _page += 1
+    _oa_fallback = False
+    if not cites:
+        # OpenAlex fallback (2026-12-02): forward chasing must not die
+        # with EuropePMC. filter=cites:<openalex-id> gives the same
+        # papers, with PMIDs resolved from ids.pmid.
+        _oa_cites, _oa_hit = _openalex_cited_by(
+            pid, max_results, deadline=_deadline)
+        if _oa_cites:
+            cites = _oa_cites
+            hit_count = _oa_hit
+            _oa_fallback = True
     if not cites:
         note = f"no response within the {COMMAND_DEADLINE_SEC:g}s deadline"
         if _epmc_breaker_is_open():
             note += ("; EuropePMC circuit breaker is open (3 consecutive "
                      "failures) — EPMC calls are skipped for 5 minutes")
+        note += "; OpenAlex fallback also returned nothing"
         click.echo(json.dumps({"error": "EuropePMC citations request failed.",
                                "pmid": pid,
                                "note": note},
@@ -2933,10 +3310,15 @@ def citedby_cmd(pmid: str, max_results: int, sort: str, no_cache: bool = False) 
             "id": cid,
             "source": c.get("source"),
             "title": c.get("title"),
-            "journal": (c.get("journalAbbreviation") or c.get("journalTitle")),
-            "year": c.get("pubYear"),
-            "authors": (c.get("authorString") or "")[:80],
+            # OpenAlex fallback records carry journal/year/authors under
+            # their own keys; prefer the EPMC ones when present.
+            "journal": (c.get("journalAbbreviation") or c.get("journalTitle")
+                        or c.get("journal")),
+            "year": c.get("pubYear") or c.get("year"),
+            "authors": ((c.get("authorString") or c.get("authors") or ""))[:80],
             "type": c.get("citationType"),
+            **({"citation_source": "openalex", "doi": c.get("doi")}
+               if c.get("citation_source") == "openalex" else {}),
         })
     if sort == "date":
         out.sort(key=lambda r: (r.get("year") or ""), reverse=True)
@@ -2945,7 +3327,12 @@ def citedby_cmd(pmid: str, max_results: int, sort: str, no_cache: bool = False) 
         # relevant first) instead of pretending to sort.
         pass
     click.echo(json.dumps({"pmid": pid, "hit_count": data.get("hitCount"),
-                           "n": len(out), "r": out},
+                           "n": len(out), "r": out,
+                           "citation_source": ("openalex" if _oa_fallback
+                                               else "europepmc"),
+                           **({"note": "EuropePMC citations unavailable; "
+                                       "OpenAlex fallback used."}
+                              if _oa_fallback else {})},
                           ensure_ascii=False, separators=(",", ":")))
 
 
@@ -3034,14 +3421,15 @@ def refs_cmd(pmid: str, max_results: int, no_cache: bool = False) -> None:
 
 def _refs_openalex(pmid: str, max_results: int, degraded: str | None,
                    deadline: float | None = None) -> tuple[list, str | None]:
-    """Resolve a paper's reference list through OpenAlex (no key required).
+    """Resolve a paper's reference list through OpenAlex (keyed when a
+    key is available; unauthenticated otherwise).
 
     EuropePMC's /references endpoint returns 503 during maintenance windows;
     OpenAlex keeps a referenced_works array that maps back to PubMed IDs.
     """
-    body = http_request(
-        f"https://api.openalex.org/works/pmid:{pmid}?select=id,referenced_works",
-        "openalex", deadline=deadline)
+    body = _openalex_get(
+        f"{OPENALEX_BASE_URL}/works/pmid:{pmid}?select=id,referenced_works",
+        deadline=deadline)
     if not body:
         return [], degraded
     try:
@@ -3054,9 +3442,9 @@ def _refs_openalex(pmid: str, max_results: int, degraded: str | None,
     # OpenAlex OR-filters take the values after ONE field name:
     # filter=openalex_id:W1|W2  (repeating the prefix yields zero results).
     q = "openalex_id:" + "|".join(ids)
-    url = ("https://api.openalex.org/works?filter=" + urllib.parse.quote(q) +
+    url = (f"{OPENALEX_BASE_URL}/works?filter=" + urllib.parse.quote(q) +
            "&per-page=50&select=id,ids,title,publication_year,doi")
-    body2 = http_request(url, "openalex", deadline=deadline)
+    body2 = _openalex_get(url, deadline=deadline)
     out: list[dict] = []
     if body2:
         try:
@@ -3888,6 +4276,8 @@ def _run_search(query: str, max_results: int, from_date: str | None,
     _LEG_FAILURES.clear()
     _EPMC_LEG_INFO["breaker_open"] = False
     _EPMC_LEG_INFO["sort_fallback"] = False
+    for _k in _OA_ENRICH_INFO:
+        _OA_ENRICH_INFO[_k] = 0
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_us = ex.submit(search_pubmed, query, pool, from_date, to_date, pm_clause)
         f_eu = ex.submit(search_europepmc, query, pool, from_date, to_date, sort,

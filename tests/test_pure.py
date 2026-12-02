@@ -715,6 +715,138 @@ def test_epmc_no_keepalive_and_user_agent():
     assert "keep-alive" in src.lower() or "Keep-alive" in src
 
 
+# ---------------------------------------------------------------------------
+# API-key wiring (2026-12-02): NCBI + OpenAlex keys, S2 placeholder only.
+# No real key value appears anywhere here — "TEST-KEY-123" is a dummy.
+# ---------------------------------------------------------------------------
+
+def test_ncbi_url_env_key():
+    os.environ["NCBI_API_KEY"] = "TEST-KEY-123"
+    try:
+        url = med_search_cli._ncbi_url(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+            "?db=pubmed&term=x&retmode=json")
+        assert "api_key=TEST-KEY-123" in url, url
+        assert med_search_cli._NCBI_KEY_SOURCE == "env"
+    finally:
+        del os.environ["NCBI_API_KEY"]
+
+
+def test_openalex_url_env_key():
+    os.environ["OPENALEX_API_KEY"] = "TEST-KEY-123"
+    try:
+        url = med_search_cli._openalex_url(
+            "https://api.openalex.org/works/pmid:37518084?select=id")
+        assert "api_key=TEST-KEY-123" in url, url
+        assert med_search_cli._OPENALEX_KEY_SOURCE == "env"
+    finally:
+        del os.environ["OPENALEX_API_KEY"]
+
+
+def test_keyed_url_no_key_fallback():
+    # No env key and no Vault surrogate available -> unauthenticated,
+    # URL unchanged, source "none" (never an error, never a fake key).
+    orig_env_ncbi = os.environ.pop("NCBI_API_KEY", None)
+    orig_loader = med_search_cli._load_dynamic_credentials
+    med_search_cli._load_dynamic_credentials = lambda: None
+    try:
+        url, source = med_search_cli._keyed_url(
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+            "?db=pubmed&term=x", env_name="NCBI_API_KEY",
+            credential="custom.ncbi",
+            allowed_hosts=["eutils.ncbi.nlm.nih.gov"])
+        assert source == "none", source
+        assert url == ("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+                       "esearch.fcgi?db=pubmed&term=x")
+        assert "api_key" not in url
+    finally:
+        med_search_cli._load_dynamic_credentials = orig_loader
+        if orig_env_ncbi is not None:
+            os.environ["NCBI_API_KEY"] = orig_env_ncbi
+
+
+def test_openalex_parse_works():
+    payload = {"results": [
+        {"id": "https://openalex.org/W4385406101",
+         "ids": {"pmid": "https://pubmed.ncbi.nlm.nih.gov/37518084"},
+         "title": "Drainage paper", "cited_by_count": 39,
+         "is_retracted": False,
+         "referenced_works": ["https://openalex.org/W1"] * 34},
+        {"id": "https://openalex.org/W999",
+         "ids": {"pmid": "https://pubmed.ncbi.nlm.nih.gov/123"},
+         "title": "Retracted paper", "cited_by_count": 5,
+         "is_retracted": True, "referenced_works": []},
+        {"id": "https://openalex.org/W888", "ids": {},
+         "title": "No PMID", "cited_by_count": 7},
+    ]}
+    out = med_search_cli._openalex_parse_works(payload)
+    assert set(out) == {"37518084", "123"}, out
+    assert out["37518084"]["cited_by_count"] == 39
+    assert out["37518084"]["openalex_id"] == "W4385406101"
+    assert len(out["37518084"]["referenced_works"]) == 34
+    assert out["123"]["is_retracted"] is True
+    assert med_search_cli._openalex_parse_works({}) == {}
+    assert med_search_cli._openalex_parse_works(None) == {}
+
+
+def test_citation_disagreement():
+    # 2026-12-02 trio: OpenAlex ~2.4x EuropePMC — all three flag.
+    assert med_search_cli._citation_disagreement(206, 86) is True
+    assert med_search_cli._citation_disagreement(39, 18) is True
+    assert med_search_cli._citation_disagreement(33, 13) is True
+    # Close counts, small gaps, missing data: no flag.
+    assert med_search_cli._citation_disagreement(100, 90) is False
+    assert med_search_cli._citation_disagreement(12, 10) is False
+    assert med_search_cli._citation_disagreement(5, 4) is False
+    assert med_search_cli._citation_disagreement(None, 5) is False
+    assert med_search_cli._citation_disagreement(20, 20) is False
+    # 2x ratio but a trivial absolute gap is not material.
+    assert med_search_cli._citation_disagreement(4, 2) is False
+    # One side zero, the other sizeable: material.
+    assert med_search_cli._citation_disagreement(0, 15) is True
+
+
+def test_openalex_enrich_citations():
+    canned = {
+        "37518084": {"openalex_id": "W4385406101", "cited_by_count": 39,
+                     "is_retracted": False, "title": "Lin",
+                     "referenced_works": []},
+        "37007580": {"openalex_id": "W4323794364", "cited_by_count": 33,
+                     "is_retracted": False, "title": "Mahmoud",
+                     "referenced_works": []},
+        "25209740": {"openalex_id": "W2042246610", "cited_by_count": 206,
+                     "is_retracted": True, "title": "HPB",
+                     "referenced_works": []},
+    }
+    orig = med_search_cli._openalex_works_by_pmid
+    med_search_cli._openalex_works_by_pmid = lambda pmids, deadline=None: {
+        p: canned[p] for p in pmids if p in canned}
+    for _k in med_search_cli._OA_ENRICH_INFO:
+        med_search_cli._OA_ENRICH_INFO[_k] = 0
+    try:
+        records = [
+            {"pmid": "37518084", "cited_by": 18,
+             "cited_by_source": "europepmc"},   # EPMC kept, OA noted, disagree
+            {"pmid": "37007580", "cited_by": None},  # filled from OpenAlex
+            {"pmid": "25209740", "cited_by": 86,
+             "cited_by_source": "europepmc"},   # disagree + retracted via OA
+            {"pmid": "99999999", "cited_by": None},  # no OA data: untouched
+        ]
+        stats = med_search_cli._openalex_enrich_citations(records)
+        assert records[0]["cited_by"] == 18  # EuropePMC stays primary
+        assert records[0]["cited_by_openalex"] == 39
+        assert records[0]["citation_disagreement"] is True
+        assert records[1]["cited_by"] == 33
+        assert records[1]["cited_by_source"] == "openalex"
+        assert records[2]["retracted"] is True
+        assert records[2]["retracted_source"] == "openalex"
+        assert records[3]["cited_by"] is None
+        assert stats == {"filled": 1, "disagreements": 2,
+                         "retracted_flagged": 1, "cross_checked": 3}, stats
+    finally:
+        med_search_cli._openalex_works_by_pmid = orig
+
+
 if __name__ == "__main__":
     # pytest is not installed in the VM, and `python3 tests/test_pure.py`
     # used to exit 0 without executing any test. Run all zero-arg
