@@ -393,7 +393,9 @@ def test_circuit_breaker_state_machine():
     f2, opened2 = trans(f, opened, True, now + 302)
     assert (f2, opened2) == (0, None)                 # success resets
     f3, opened3 = trans(f, opened, False, now + 302)
-    assert f3 == 4 and opened3 == now + 302            # failed probe re-opens
+    assert f3 == 3 and opened3 == now + 302            # failed probe re-opens,
+    # but the count is capped at the threshold (2026-12-02 EPMC fix: it
+    # used to climb 3 -> 4 -> 5 ... while open, re-opening forever)
 
 
 def test_epmc_get_cache_hit_no_network():
@@ -508,6 +510,137 @@ def test_http_request_attempts_by_kind():
     finally:
         urllib.request.urlopen = orig_open
         med_search_cli._sleep_capped = orig_sleep
+
+
+def test_breaker_failure_capped_at_threshold():
+    # 2026-12-02 EPMC fix: a failure while the breaker is already open
+    # used to increment the count without bound (observed 6 -> 7 in the
+    # live DB) and re-open the breaker at now, so a -S date search whose
+    # half-open probe kept failing on the broken FIRST_PDATE sort could
+    # never recover. The count is now capped at the threshold; allow()
+    # semantics are unchanged (open in cooldown, half-open after it).
+    allow = med_search_cli._breaker_allow
+    trans = med_search_cli._breaker_transition
+    now = 1700000000.0
+    f, opened = trans(3, now, False, now + 10)
+    assert (f, opened) == (3, now + 10)
+    f, opened = trans(f, opened, False, now + 20)
+    assert (f, opened) == (3, now + 20)
+    assert allow(f, opened, now + 21) is False
+    assert allow(f, opened, now + 20 + 300) is True
+    f2, opened2 = trans(f, opened, True, now + 321)
+    assert (f2, opened2) == (0, None)
+
+
+def test_epmc_date_sort_failure_not_counted():
+    # 2026-12-02 EPMC fix: FIRST_PDATE desc 503s server-side while
+    # relevance returns 200, so the date attempt's failure must not
+    # count toward the breaker. A -S date search whose date attempt
+    # fails and whose relevance fallback succeeds leaves the breaker
+    # at 0 failures — previously the date failure stood (the fallback
+    # was served from cache / timed out at 12 s) and three -S date
+    # searches tripped the breaker on a healthy EPMC.
+    import tempfile
+    db = tempfile.mktemp(suffix=".db")
+    orig_db = med_search_cli.DB_FILE
+    orig_get = med_search_cli._epmc_get
+    calls = []
+
+    def fake_get(url, kind, deadline=None, attempts=2, timeout=12.0, **kwargs):
+        calls.append((url, attempts, timeout, kwargs.get("count_failure", True)))
+        if "FIRST_PDATE" in url:
+            return None
+        return (b'{"resultList":{"result":[{"pmid":"123",'
+                b'"title":"Liver abscess drainage",'
+                b'"firstPublicationDate":"2023-01-01","citedByCount":5,'
+                b'"pubTypeList":{"pubType":["Journal Article"]}}]}}')
+
+    try:
+        med_search_cli.DB_FILE = db
+        med_search_cli.init_db()
+        med_search_cli._epmc_get = fake_get
+        med_search_cli._EPMC_LEG_INFO["sort_fallback"] = False
+        med_search_cli._LEG_FAILURES.clear()
+        recs = med_search_cli.search_europepmc("liver abscess", 5, sort="date")
+        assert len(recs) == 1 and recs[0]["pmid"] == "123", recs
+        assert med_search_cli._EPMC_LEG_INFO["sort_fallback"] is True
+        assert med_search_cli._epmc_breaker_get()[0] == 0
+        date_calls = [c for c in calls if "FIRST_PDATE" in c[0]]
+        assert len(date_calls) == 1, date_calls
+        assert date_calls[0][1] == 1, date_calls          # one cheap attempt
+        assert date_calls[0][3] is False, date_calls      # ... not counted
+        fb_calls = [c for c in calls if "FIRST_PDATE" not in c[0]]
+        assert len(fb_calls) == 1, fb_calls
+        assert fb_calls[0][1] == 2 and fb_calls[0][2] == 30.0, fb_calls
+    finally:
+        med_search_cli._epmc_get = orig_get
+        med_search_cli.DB_FILE = orig_db
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(db + suffix)
+            except OSError:
+                pass
+
+
+def test_epmc_search_timeouts_cover_slow_epmc():
+    # 2026-12-02 EPMC fix: a relevance search that returns 200 takes
+    # ~29 s when EPMC is slow, so the search calls must use the 30 s
+    # search timeout (attempts=2) — the old 12 s first attempt timed
+    # out before the server answered, and the single-attempt 12 s
+    # fallback could never recover. Parameter-level check, no network.
+    orig_get = med_search_cli._epmc_get
+    calls = []
+
+    def fake_get(url, kind, deadline=None, attempts=2, timeout=12.0, **kwargs):
+        calls.append((url, attempts, timeout, kwargs.get("count_failure", True)))
+        return (b'{"resultList":{"result":[{"pmid":"123",'
+                b'"title":"Liver abscess drainage",'
+                b'"firstPublicationDate":"2023-01-01","citedByCount":5,'
+                b'"pubTypeList":{"pubType":["Journal Article"]}}]}}')
+
+    try:
+        med_search_cli._epmc_get = fake_get
+        med_search_cli._EPMC_LEG_INFO["sort_fallback"] = False
+        med_search_cli._LEG_FAILURES.clear()
+        recs = med_search_cli.search_europepmc("liver abscess", 5, sort="relevance")
+        assert len(recs) == 1, recs
+        assert len(calls) == 1, calls
+        assert calls[0][1] == 2 and calls[0][2] == 30.0, calls
+        assert calls[0][3] is True, calls  # primary relevance counts
+    finally:
+        med_search_cli._epmc_get = orig_get
+
+
+def test_epmc_live_search_returns_records():
+    # Live probe: EuropePMC relevance search for a known query returns
+    # records. Skipped (returns, counts as pass) when the network or
+    # EPMC is unavailable, so an offline run never fails on it — but
+    # when EPMC answers it asserts the fixed transport end to end.
+    # Uses a temp DB so the real breaker/cache are untouched.
+    import tempfile
+    db = tempfile.mktemp(suffix=".db")
+    orig_db = med_search_cli.DB_FILE
+    try:
+        med_search_cli.DB_FILE = db
+        med_search_cli.init_db()
+        med_search_cli._EPMC_LEG_INFO["sort_fallback"] = False
+        med_search_cli._LEG_FAILURES.clear()
+        recs = med_search_cli.search_europepmc("liver abscess", 5,
+                                               sort="relevance")
+        if not recs:
+            print("SKIPPED test_epmc_live_search_returns_records: "
+                  "EuropePMC returned no records (network down or "
+                  "upstream brownout)")
+            return
+        assert all(r.get("pmid") for r in recs), recs
+        assert med_search_cli._epmc_breaker_get()[0] == 0
+    finally:
+        med_search_cli.DB_FILE = orig_db
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(db + suffix)
+            except OSError:
+                pass
 
 
 def test_epmc_date_sort_fallback():

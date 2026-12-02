@@ -73,6 +73,14 @@ EPMC_BASE_URL = os.getenv(
 # never the ~90 s of retries the 2 Dec fix2 build spent.
 EPMC_SUBDEADLINE_SEC = float(os.getenv("MED_SEARCH_EPMC_SUBDEADLINE_SEC", "45"))
 EPMC_FIRST_TIMEOUT_SEC = 12.0
+# Search-leg timeout for EuropePMC: 30 s per attempt. Measured 2026-12-02
+# ~17:40 HKT: a relevance search that returns HTTP 200 takes ~29 s
+# (curl 28.8 s; urllib with the tool's UA times out at 12 s), so the old
+# 12 s first attempt could never succeed on a slow-but-alive EPMC and the
+# relevance fallback always timed out, leaving the date-sort 503's breaker
+# failure standing. Still bounded by the 45 s leg deadline, so a dead
+# EPMC costs <=45 s, as before.
+EPMC_SEARCH_TIMEOUT_SEC = 30.0
 # Circuit breaker: after 3 consecutive EPMC failures, skip EPMC calls
 # fast for 5 minutes, then half-open with a single probe call. Reset on
 # any success. Persisted in the SQLite DB (epmc_breaker table) so it
@@ -825,14 +833,16 @@ def _breaker_transition(failures: int, opened_at: float | None, success: bool,
                         now: float | None = None,
                         threshold: int = EPMC_BREAKER_THRESHOLD) -> tuple[int, float | None]:
     """Pure: next (failures, opened_at) after one EPMC outcome.
-    Any success resets to (0, None). A failure increments; reaching the
-    threshold opens the breaker at ``now``; a further failure while
-    already open re-opens it at ``now`` (cooldown restarts)."""
+    Any success resets to (0, None). A failure increments, capped at the
+    threshold, so the count cannot climb without bound while the breaker
+    is open; reaching the threshold opens the breaker at ``now``; a
+    further failure while already open re-opens it at ``now`` (cooldown
+    restarts) but does not raise the count above the threshold."""
     if success:
         return 0, None
     if now is None:
         now = time.time()
-    failures = failures + 1
+    failures = min(failures + 1, threshold)
     if failures >= threshold:
         return failures, now
     return failures, opened_at
@@ -1694,19 +1704,38 @@ def search_europepmc(query: str, max_results: int,
     # The caller (search_cmd / _run_search) also only waits this long for
     # the leg, so a dead EPMC costs PubMed time + <=45 s, never ~90 s.
     _leg_deadline = time.monotonic() + EPMC_SUBDEADLINE_SEC
-    body = _epmc_get(_search_url(sort), "search", deadline=_leg_deadline,
-                     attempts=2, timeout=EPMC_FIRST_TIMEOUT_SEC)
+    if sort == "date":
+        # FIRST_PDATE desc 503s server-side (0/4 in the 2026-12-02 probes,
+        # and 503 again 2026-12-02 ~17:40 HKT while relevance returned
+        # 200): one cheap attempt only, and its failure is NOT outage
+        # evidence — count_failure=False, so a broken sort variant can
+        # never trip the breaker. The relevance fallback below is the
+        # real call; a strict date sort was already only a hint (fix2).
+        body = _epmc_get(_search_url(sort), "search", deadline=_leg_deadline,
+                         attempts=1, timeout=EPMC_FIRST_TIMEOUT_SEC,
+                         count_failure=False)
+    else:
+        # Relevance / citations sorts: the call that must succeed on a
+        # slow-but-alive EPMC. Per-attempt timeout is 30 s, not 12 s:
+        # a 200 relevance search measured ~29 s on 2026-12-02 ~17:40,
+        # so 12 s/18 s attempts timed out before the server answered.
+        # Still bounded by the 45 s leg deadline (http_request caps
+        # each attempt by the time left), so a dead EPMC costs <=45 s.
+        body = _epmc_get(_search_url(sort), "search", deadline=_leg_deadline,
+                         attempts=2, timeout=EPMC_SEARCH_TIMEOUT_SEC)
     if body is None and sort == "date":
         # Date-sort caution: FIRST_PDATE desc is the flakiest sort in the
         # probes (0/1 — a single fast 503; relevance 19/19). If the leg
-        # fails on it, retry ONCE with relevance sort inside the same
+        # fails on it, retry with relevance sort inside the same
         # leg budget and record the fallback — do not burn the whole
         # budget on the flakiest sort, and do NOT re-sort client-side
         # (fix2 decision: a strict date sort pushes the 2023 drainage
-        # meta-analyses out of the Q8 top 15).
+        # meta-analyses out of the Q8 top 15). Two attempts at the
+        # 30 s search timeout: a slow 200 (~29 s measured) must fit
+        # in the first attempt, not time out at 12 s as before.
         body = _epmc_get(_search_url("relevance"), "search",
-                         deadline=_leg_deadline, attempts=1,
-                         timeout=EPMC_FIRST_TIMEOUT_SEC, count_failure=False)
+                         deadline=_leg_deadline, attempts=2,
+                         timeout=EPMC_SEARCH_TIMEOUT_SEC, count_failure=False)
         if body is not None:
             _EPMC_LEG_INFO["sort_fallback"] = True
             # The leg recovered: cancel the date attempt's failure, so
